@@ -61,6 +61,9 @@ export async function requestUserAction(
  * holding live sessions, so it deserves a look. The client is the right place to
  * ask: it already knows this user's rules, and someone in auto-accept mode has
  * said once, globally, that they do not want to be asked.
+ *
+ * False only for a person who said no: `decline`, or `accept` with the box
+ * unticked. No prompt, a failed prompt and a dismissed one all proceed.
  */
 export async function confirmWithUser(title: string, message: string): Promise<boolean> {
   if (!client || !canAsk()) {
@@ -80,6 +83,20 @@ export async function confirmWithUser(title: string, message: string): Promise<b
         required: ['proceed'],
       },
     });
+    /*
+     * Only an explicit no refuses. `cancel` is the prompt going away without an
+     * answer, and that is also exactly what a client with nobody behind it
+     * sends: `claude -p` advertises elicitation and replies `{action: 'cancel'}`
+     * within milliseconds (measured, agent-company#649), so treating it as a
+     * refusal turned every procedure_save from a headless worker into
+     * "the user declined". Nobody declined; nobody was there. That is the case
+     * above — the prompt could not be shown — and it gets the same answer.
+     */
+    if (answer.action === 'cancel') {
+      trace.write('gate', 'confirm',
+          `${title} — the prompt was dismissed unanswered, so this proceeds.`);
+      return true;
+    }
     const ok = answer.action === 'accept' && answer.content?.['proceed'] === true;
     trace.write('gate', 'confirm', `${title} — the user ${ok ? 'agreed' : 'declined'}.`, { ok });
     return ok;
