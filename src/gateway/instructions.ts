@@ -8,6 +8,7 @@
  * and `trust()` would eventually mark it stale — a founding invariant decaying
  * like a tip about a date format.
  */
+import { askManager } from '../browser/askUser.ts';
 import { ENV_SCOPE, GLOBAL_SCOPE } from '../memory/store.ts';
 import { apiMap, places, procedures, store } from './context.ts';
 
@@ -20,6 +21,29 @@ import { apiMap, places, procedures, store } from './context.ts';
  * founding invariant decaying like a tip about a date format. MCP has a place
  * for exactly this, delivered once at connect and outside the agent's reach.
  */
+/** Where what a worker cannot do goes, when BROWSER_ASK_MANAGER names someone (askUser.ts): never the owner. */
+function managerAsk(manager: string): string {
+  return 'A CAPTCHA is yours to solve. You can see the page, so read the challenge and act on it: tick the box, pick ' +
+    'the tiles it names, type the characters, try the audio option. The owner is never sent one. After two ' +
+    `honest failures, \`browser_ask_user\` with \`need: "captcha", attempts: 2\` hands it to \`${manager}\`.\n\n` +
+    'A cookie banner, terms or a permission prompt is yours too: take the smallest choice that lets you continue.\n\n' +
+    'What is genuinely not yours: a card number, a two-factor code you have no way to obtain, and a form field ' +
+    'whose correct value is not knowable from the page. Do not guess at those; call `browser_ask_user`. Nothing ' +
+    `from this browser reaches the owner: it tells you how to hand the step to \`${manager}\` (\`tell\`, with ` +
+    'a screenshot), who decides whether the owner is needed. Meanwhile carry on with what does not depend on it.';
+}
+
+const OWNER_ASK =
+  'A CAPTCHA is worth one honest attempt before you escalate. You can see the page, so read the ' +
+  'challenge and act on it: tick the box, pick the tiles it names, type the characters. Two failures ' +
+  'is the limit — past that you are training their model against yourself, and it is time to ask.\n\n' +
+  'What is genuinely not yours: a card number, a two-factor code you have no way to obtain, and a form ' +
+  'field whose correct value is not knowable from the page. Call `browser_ask_user` the moment you ' +
+  'recognise one, before trying and failing. It raises the tab, reaches the user wherever they are — ' +
+  'their client if it can prompt, otherwise their chat app — and returns by itself once they have ' +
+  'acted, without them replying. Stopping to ask costs one call; guessing at someone else\'s form is ' +
+  'not recoverable.';
+
 export const INSTRUCTIONS =
   'This is a real browser holding the user\'s live, logged-in sessions — the same profile they use ' +
   'themselves. That is the whole premise: no per-service credentials, no connectors to authorize, ' +
@@ -44,15 +68,7 @@ export const INSTRUCTIONS =
   'what is missing: a 2FA code, an approval on the phone, a password the site rejected. When nothing is stored, ' +
   'save what you are given with `browser_credentials_save`, so the next agent is not asked the same question. ' +
   'Never repeat a password back in your reply.\n\n' +
-  'A CAPTCHA is worth one honest attempt before you escalate. You can see the page, so read the ' +
-  'challenge and act on it: tick the box, pick the tiles it names, type the characters. Two failures ' +
-  'is the limit — past that you are training their model against yourself, and it is time to ask.\n\n' +
-  'What is genuinely not yours: a card number, a two-factor code you have no way to obtain, and a form ' +
-  'field whose correct value is not knowable from the page. Call `browser_ask_user` the moment you ' +
-  'recognise one, before trying and failing. It raises the tab, reaches the user wherever they are — ' +
-  'their client if it can prompt, otherwise their chat app — and returns by itself once they have ' +
-  'acted, without them replying. Stopping to ask costs one call; guessing at someone else\'s form is ' +
-  'not recoverable.';
+  (askManager() ? managerAsk(askManager()) : OWNER_ASK);
 
 /**
  * One line per site that already has something, delivered with the

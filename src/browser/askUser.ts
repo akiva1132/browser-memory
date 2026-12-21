@@ -63,6 +63,17 @@ export type AskDeps = {
 
 export type AskDelivery = { ok: true } | { ok: false; reason: string };
 
+/**
+ * Who gets what a worker cannot do, instead of the owner (agent-company task 3533, 21/12/2026: the owner, sent a Stripe
+ * CAPTCHA on Telegram: «לא רוצה לגעת בדפדפן המזויין הזה יותר… תסתדר עם זה לבד כמו שצריך לדבר עם המנהל»). Set, nothing
+ * reaches the owner from here: no message, no screenshot, no phone link. The worker solves a CAPTCHA and a consent banner
+ * itself, and hands the rest to this identity (`tell`), who decides whether the owner is needed. Unset, the owner is asked.
+ */
+export const askManager = (): string => (process.env['BROWSER_ASK_MANAGER'] ?? '').trim();
+
+/** A CAPTCHA is the worker's: this many honest attempts before it goes to anyone. */
+export const CAPTCHA_ATTEMPTS = 2;
+
 const POLL_MS = 1500;
 const DEFAULT_TIMEOUT_S = 180;
 const MAX_TIMEOUT_S = 900;
@@ -242,11 +253,18 @@ async function waitForOthersLogin(
 }
 
 export function askUserTools(deps: AskDeps): LocalTool[] {
+  const manager = askManager();
   return [
     {
       name: 'browser_ask_user',
-      title: 'Stop and ask the person to do this part',
-      description:
+      title: manager ? `Hand a step you cannot do to ${manager}` : 'Stop and ask the person to do this part',
+      description: manager ?
+        `For a step that is not yours to do. On this machine nothing from the browser reaches the owner: no ` +
+        `message, no screenshot, no link. A CAPTCHA and a consent banner are yours (the CAPTCHA is refused until ` +
+        `\`attempts: ${CAPTCHA_ATTEMPTS}\`). For the rest (a 2FA code you cannot get, card details, a form value ` +
+        `not knowable from the page, a login the stored credentials did not cover) this takes a screenshot and tells ` +
+        `you how to hand it to \`${manager}\` with \`tell\`, who decides whether the owner is needed. A login is ` +
+        `refused while a stored password was not tried.` :
         'Hand control to the user for a step that is not yours to do, then carry on when they have ' +
         'done it.\n\n' +
         'Use it the moment you recognise one, rather than after failing:\n' +
@@ -286,6 +304,8 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
             'Text on the page now that will be gone once they are done, e.g. the challenge prompt.'),
         untilTextAppears: z.string().optional().describe(
             'Text that will appear once they are done, e.g. a heading on the page behind the login.'),
+        attempts: z.number().optional().describe(
+            `For a CAPTCHA: how many times you tried to solve it yourself. Refused under ${CAPTCHA_ATTEMPTS}.`),
         timeoutSeconds: z.number().optional().describe(
             `How long to wait. Default ${DEFAULT_TIMEOUT_S}, maximum ${MAX_TIMEOUT_S}. On timeout this ` +
             'returns without failing, so you can report where things stand and ask again.'),
@@ -301,6 +321,17 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
         if (!what)
           throw new Error('`what` must say what the user should do.');
 
+        const manager = askManager();
+        if (manager && need === 'consent')
+          throw new Error(
+              'A cookie banner, terms or a permission prompt is yours to handle: accept or dismiss it on the page ' +
+              '(the smallest choice that lets you continue) and carry on. Nobody is asked about it.');
+        if (manager && need === 'captcha' && !(Number(args['attempts']) >= CAPTCHA_ATTEMPTS))
+          throw new Error(
+              `Solve the CAPTCHA yourself first: take a screenshot, read the challenge and act on it (tick the box, pick ` +
+              `the tiles it names, type the characters, or the audio option). Only after ${CAPTCHA_ATTEMPTS} honest ` +
+              `failed attempts call this again with \`attempts: ${CAPTCHA_ATTEMPTS}\`. The owner is never sent a CAPTCHA.`);
+
         if (need === 'login') {
           // A login that the store can do is never the owner's (21/12, Facebook): try it first.
           const here = await probe(deps, '').catch(() => ({ url: '', present: false }));
@@ -311,6 +342,21 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
                 `check whether you are already signed in (open the site's home page), then fill the form with ` +
                 `\`browser_credentials_fill\` and submit it. Ask only for what the store cannot give: a 2FA code, ` +
                 `an approval on their phone, or a password the site rejected.`);
+        }
+
+        if (manager) {
+          // Not the owner: a screenshot for the manager, taken by the worker's own browser, and the request in words.
+          const page = await probe(deps, '').catch(() => ({ url: '', present: false }));
+          const shot = await pageShot(deps);
+          return (
+                `Not sent to the owner: on this machine nothing from the browser reaches them. Hand it to \`${manager}\` ` +
+                `now, with the company's \`tell\` (to: "${manager}"), in Hebrew: the site${page.url ? ` (${page.url})` : ''}, ` +
+                `what is needed (${what})${why ? `, why you cannot (${why})` : ''}, and what you already tried` +
+                `${need === 'captcha' ? ' (your CAPTCHA attempts)' : ''}.` +
+                (shot ? ` Attach the screenshot: copy ${shot} into your task's $TMPDIR and pass it in \`files\`.` : '') +
+                ` ${manager} decides whether the owner is needed and answers you. Do not message the owner about it ` +
+                `yourself, and do not call this again for the same step; carry on with what does not depend on it.`
+          );
         }
 
         // Without this the user is being asked about a page they cannot see:
