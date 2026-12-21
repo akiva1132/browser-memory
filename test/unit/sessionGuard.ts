@@ -24,8 +24,8 @@ assert.ok(sessionHazard('browser_evaluate', { function: '() => fetch("/x"); Netw
 assert.equal(run(`async (page) => { const p = page.context().pages().find(x => x.url().includes('localhost:5174')); await p.evaluate(() => localStorage.clear()); await p.goto('http://localhost:5174/login'); }`), undefined);
 assert.equal(sessionHazard('browser_evaluate', { function: '() => localStorage.clear()' }, '127.0.0.1'), undefined);
 assert.equal(sessionHazard('browser_navigate', { url: 'http://127.0.0.1:5394/logout' }), undefined);
-// A separate context has no cookies of the profile.
-assert.equal(run(`async (page) => { const ctx = await page.context().browser().newContext(); await ctx.clearCookies(); }`), undefined);
+// A separate context has no cookies of the profile, and nothing to clear: working in it is fine.
+assert.equal(run(`async (page) => { const ctx = await page.context().browser().newContext(); const p = await ctx.newPage(); await p.goto('https://www.facebook.com/'); await ctx.close(); }`), undefined);
 // Asked for by the owner, said in the code.
 assert.equal(run(`async (page) => { // end-session: עקיבא ביקש להחליף חשבון ב-X\n await p.goto('https://x.com/logout'); }`), undefined);
 // Ordinary calls.
@@ -51,9 +51,24 @@ assert.ok(sessionHazard('browser_evaluate', { function: "async () => { await fet
 assert.ok(sessionHazard('browser_evaluate', { function: "() => { location.href = '/logout'; }" }, 'github.com'));
 assert.ok(sessionHazard('browser_evaluate', { function: "() => fetch('/account?action=logout')" }, 'example.com'));
 assert.equal(sessionHazard('browser_evaluate', { function: "() => fetch('/api/logout')" }, 'localhost'), undefined);
-// Comments are not code; Tailscale and bare machine names are local.
-assert.equal(run(`async (page) => { // never clearCookies( here\n return page.url(); }`, 'facebook.com'), undefined);
+// Tailscale and bare machine names are local.
 assert.equal(sessionHazard('browser_navigate', { url: 'http://100.121.121.85:8080/logout' }), undefined);
 assert.equal(sessionHazard('browser_navigate', { url: 'http://devbox:8080/logout' }), undefined);
 
 console.log('sessionGuard (review): ok');
+
+// ── after the narrow review ──────────────────────────────────────────────────
+// `//` inside a string is not a comment: the code is checked as written.
+assert.ok(run(`async (page) => { const u = 'https:' + '//www.facebook.com'; await page.context().clearCookies({ domain: '.facebook.com' }); }`));
+assert.ok(run(`async (page) => { await page.setExtraHTTPHeaders({ accept: '*/*' }); await page.context().clearCookies(); }`));
+// newContext in the code does not let a sign-out through, nor a clear of the shared context.
+assert.ok(run(`async (page) => { const c = await page.context().browser().newContext(); await page.goto('https://x.com/logout'); }`));
+assert.ok(run(`async (page) => { const n = await page.context().browser().newContext(); const ctx = await page.context(); await ctx.clearCookies(); }`));
+// Any clearCookies without a literal dev-server domain, on any page.
+for (const f of [`{name:'datr'}`, `{}`, `{ domain: d }`, `{ domain: 'localhost', name: 'x' }`])
+  assert.ok(run(`async (page) => { await page.context().clearCookies(${f}); }`, 'localhost'), f);
+assert.equal(run(`async (page) => { await page.context().clearCookies({ domain: '.localhost' }); }`, 'localhost'), undefined);
+// The page decides: a "localhost" mention does not make code on facebook.com local.
+assert.ok(sessionHazard('browser_evaluate', { function: "() => { /* localhost */ localStorage.clear(); }" }, 'facebook.com'));
+
+console.log('sessionGuard (narrow review): ok');

@@ -24,29 +24,25 @@ const SIGN_OUT_URL = new RegExp(String.raw`([/?&]|=)${SIGN_OUT}(?=$|[/?#&=.])`, 
 /** The same as a relative URL in code: fetch('/api/logout'), location.href = '/logout', '?action=logout'. */
 const SIGN_OUT_PATH = new RegExp(String.raw`['"\x60]([/?][^'"\x60\s]*?)?([/?&]|=)${SIGN_OUT}(?=['"\x60/?#&=.])`, 'i');
 
-/** Code that wipes cookies or site storage of the shared profile. */
-const WIPES: Array<[RegExp, string]> = [
-  [/\bclearCookies\s*\(/, 'clearCookies'],
+/** Clears that reach every site, or any site, whatever page they run on. */
+const PROFILE: Array<[RegExp, string]> = [
   [/Network\.clearBrowserCookies/, 'Network.clearBrowserCookies'],
   [/Network\.deleteCookies/, 'Network.deleteCookies'],
   [/Storage\.clear(Cookies|DataForOrigin|DataForStorageKey)/, 'Storage.clear*'],
+];
+
+/** Clears of the page's own origin: harmless on our dev servers only. */
+const ORIGIN: Array<[RegExp, string]> = [
   [/\b(localStorage|sessionStorage)\.clear\s*\(/, 'localStorage.clear'],
   [/indexedDB\.deleteDatabase/, 'indexedDB.deleteDatabase'],
   [/document\.cookie\s*=[^;\n]*(expires=Thu, 01 Jan 1970|max-age=0)/i, 'expiring cookies via document.cookie'],
 ];
 
-/** Wipes the whole profile at once, whatever page the code runs on: never local. */
-const PROFILE_WIDE = /clearCookies\s*\(\s*\)|Network\.clearBrowserCookies|Storage\.clearCookies/;
+/** Every `clearCookies(` call, with what follows it up to the closing parenthesis of a simple filter. */
+const CLEAR_COOKIES = /\bclearCookies\s*\(([^)]*)\)?/g;
 
 /** The explicit, audited way through, for a sign-out the owner asked for. */
 const DELIBERATE = /end-session:\s*\S/;
-
-/** `newContext()` is a separate, empty profile; code that never touches the shared one (`page.context()`, `contexts()`) clears nobody's session. */
-const ISOLATED = /\.newContext\s*\(/;
-const SHARED = /page\.context\s*\(\s*\)\s*\.\s*clear|=\s*page\.context\s*\(\s*\)\s*;|\.contexts\s*\(\s*\)|newCDPSession/;
-
-/** Comments are not code: `// clearCookies(...)` in a note does not run. */
-const stripComments = (code: string): string => code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
 
 function hostOf(url: string): string {
   try { return new URL(url).hostname; } catch { return ''; }
@@ -72,9 +68,16 @@ const INSTEAD =
   '- if the owner asked for a sign-out (to switch accounts), add `// end-session: <what they asked>` to the code ' +
   'and run it again.';
 
+/** A `clearCookies(...)` filter that names one of our dev servers as a literal domain, and nothing broader. */
+function localFilter(args: string): boolean {
+  const d = /^\s*\{\s*domain\s*:\s*(['"`])([^'"`]+)\1\s*\}\s*$/.exec(args)?.[2];
+  return !!d && LOCAL.test(d.replace(/^\./, ''));
+}
+
 /**
  * Why this call must not run as written, or undefined when it may.
  * `name` and `args` are the upstream tool call exactly as the agent sent it; `currentHost` is the page it runs on.
+ * Checked on the code as written (a comment that names a clear is refused too: `end-session` says why).
  * A click on a "Log out" button is not caught here: only the instructions cover it.
  */
 export function sessionHazard(name: string, args: Record<string, unknown>, currentHost = ''): string | undefined {
@@ -86,31 +89,31 @@ export function sessionHazard(name: string, args: Record<string, unknown>, curre
   }
   if (name !== 'browser_run_code_unsafe' && name !== 'browser_evaluate')
     return undefined;
-  const raw = String(args['code'] ?? args['function'] ?? '');
-  if (!raw || DELIBERATE.test(raw))
-    return undefined;
-  const code = stripComments(raw);
-  if (ISOLATED.test(code) && !SHARED.test(code))
+  const code = String(args['code'] ?? args['function'] ?? '');
+  if (!code || DELIBERATE.test(code))
     return undefined;
   const external = urlsIn(code).filter(u => !LOCAL.test(hostOf(u)));
-  // Code about our own dev servers only (named in it, or the page it runs on) clears nobody's session,
-  // unless it wipes the whole profile at once.
-  const local = !external.length && (MENTIONS_LOCAL.test(code) || LOCAL.test(currentHost));
   const signOut = external.find(u => SIGN_OUT_URL.test(u));
   if (signOut)
     return `Not run: the code opens ${signOut}, which signs the shared browser out of ${hostOf(signOut)}.\n\n${INSTEAD}`;
-  if (!local && SIGN_OUT_PATH.test(code))
-    return `Not run: the code calls a sign-out path (${SIGN_OUT_PATH.exec(code)![0].slice(1)})` +
-      `${currentHost ? ` on ${currentHost}` : ''}, which signs the shared browser out of the site.\n\n${INSTEAD}`;
-  if (PROFILE_WIDE.test(code))
-    return `Not run: \`${PROFILE_WIDE.exec(code)![0]}\` deletes the cookies of every site in the shared browser at once.\n\n${INSTEAD}`;
-  // clearCookies({ domain: '.facebook.com' }) from a local page still clears Facebook.
-  const named = /clearCookies\s*\(\s*\{[^}]*domain\s*:\s*['"`/]([^'"`/$]+)/.exec(code)?.[1]?.replace(/\\/g, '').replace(/^\./, '');
-  if (named && !LOCAL.test(named))
-    return `Not run: \`clearCookies\` on ${named} would delete that site's stored session in the shared browser.\n\n${INSTEAD}`;
+  for (const m of code.matchAll(CLEAR_COOKIES)) {
+    if (m[0].endsWith(')') && localFilter(m[1] ?? ''))
+      continue;
+    return `Not run: \`${m[0].slice(0, 60)}\` deletes stored sessions in the shared browser; only ` +
+      `\`clearCookies({ domain: 'localhost' })\` (a literal dev-server domain) is cleared freely.\n\n${INSTEAD}`;
+  }
+  const wide = PROFILE.find(([re]) => re.test(code));
+  if (wide)
+    return `Not run: \`${wide[1]}\` deletes stored sessions in the shared browser.\n\n${INSTEAD}`;
+  // The rest reaches only the origin the code runs on: fine on our dev servers. The page it runs on decides;
+  // when it is not known, code that names only dev servers and no real site.
+  const local = currentHost ? LOCAL.test(currentHost) && !external.length : !external.length && MENTIONS_LOCAL.test(code);
   if (local)
     return undefined;
-  const hit = WIPES.find(([re]) => re.test(code));
+  if (SIGN_OUT_PATH.test(code))
+    return `Not run: the code calls a sign-out path (${SIGN_OUT_PATH.exec(code)![0].slice(1)})` +
+      `${currentHost ? ` on ${currentHost}` : ''}, which signs the shared browser out of the site.\n\n${INSTEAD}`;
+  const hit = ORIGIN.find(([re]) => re.test(code));
   if (hit)
     return `Not run: \`${hit[1]}\` would delete the stored session of a site in the shared browser.\n\n${INSTEAD}`;
   return undefined;
