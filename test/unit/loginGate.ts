@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { askUserTools } from '../../src/browser/askUser.ts';
+import { INSTRUCTIONS } from '../../src/gateway/instructions.ts';
 import { credentialTools, untriedSignIn } from '../../src/browser/credentials.ts';
 import type { ToolResult } from '../../src/lib/toolResult.ts';
 
@@ -51,4 +52,7 @@ url = 'https://sso.example/login';
 assert.equal(untriedSignIn(url), undefined);
 url = 'https://nothing.example/login';
 assert.equal(untriedSignIn(url), undefined);
+// Without BROWSER_ASK_MANAGER the instructions keep asking the owner, as before.
+assert.match(INSTRUCTIONS, /the moment you recognise one/);
+assert.doesNotMatch(INSTRUCTIONS, /never sent one/);
 console.log('loginGate: ok');
