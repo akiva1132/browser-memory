@@ -13,7 +13,8 @@ const staging = mkdtempSync(join(tmpdir(), 'ask-staging-'));
 process.env['BROWSER_ASK_MEDIA_DIR'] = staging;
 process.env['BROWSER_CREDENTIALS_FILE'] = join(mkdtempSync(join(tmpdir(), 'ask-manager-')), 'vault.json');
 const { askUserTools, ownerCard } = await import('../../src/browser/askUser.ts');
-const { hideTyped } = await import('../../src/lib/audit.ts');
+const { hideTyped, AuditLog } = await import('../../src/lib/audit.ts');
+const { readFileSync } = await import('node:fs');
 const { INSTRUCTIONS } = await import('../../src/gateway/instructions.ts');
 import type { ToolResult } from '../../src/lib/toolResult.ts';
 
@@ -87,6 +88,10 @@ assert.deepEqual(hideTyped('browser_type', { ref: 'e1', text: '4580123412341234'
 assert.deepEqual(hideTyped('browser_fill_form', { fields: [{ name: 'cvv', value: '123' }] }), { fields: [{ name: 'cvv', value: '«typed, 3 chars»' }] });
 assert.equal((hideTyped('browser_credentials_save', { domain: 'x', password: 'pw' }) as { password: string }).password, '«typed, 2 chars»');
 assert.deepEqual(hideTyped('browser_click', { ref: 'e2' }), { ref: 'e2' });
+const auditDir = mkdtempSync(join(tmpdir(), 'audit-'));
+new AuditLog(auditDir, 's1').record({ tool: 'browser_type', args: { ref: 'e1', text: '4580123412341234' }, outcome: 'ok', ms: 1 });
+const line = readFileSync(join(auditDir, 'audit.jsonl'), 'utf8');
+assert.ok(line.includes('typed, 16 chars') && !line.includes('4580123412341234'), 'the written line hides it');
 console.log('  typed values are hidden in the audit log');
 
 assert.match(INSTRUCTIONS, /never sent one/);
