@@ -4,11 +4,13 @@
  * worker's, and the rest goes to the manager: no message, no screenshot and no phone link to the owner.
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 process.env['BROWSER_ASK_MANAGER'] = 'yoav';
+const staging = mkdtempSync(join(tmpdir(), 'ask-staging-'));
+process.env['BROWSER_ASK_MEDIA_DIR'] = staging;
 process.env['BROWSER_CREDENTIALS_FILE'] = join(mkdtempSync(join(tmpdir(), 'ask-manager-')), 'vault.json');
 const { askUserTools } = await import('../../src/browser/askUser.ts');
 const { INSTRUCTIONS } = await import('../../src/gateway/instructions.ts');
@@ -45,6 +47,7 @@ for (const need of ['captcha', 'payment', 'form-field', 'other', 'login']) {
 }
 assert.equal(asked, 0, 'no message to the owner');
 assert.equal(handoffs, 0, 'no phone link to the owner');
+assert.deepEqual(readdirSync(staging), [], 'nothing staged for sending');
 console.log('  the rest goes to the manager, with a screenshot, and nothing to the owner');
 
 assert.match(INSTRUCTIONS, /never sent one/);

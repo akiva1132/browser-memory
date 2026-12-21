@@ -178,7 +178,7 @@ async function currentTarget(deps: AskDeps): Promise<string | undefined> {
  * picture is still an ask; an ask that threw because a screenshot failed is a
  * user who was never told anything.
  */
-async function pageShot(deps: AskDeps): Promise<string | undefined> {
+async function pageShot(deps: AskDeps, stage = true): Promise<string | undefined> {
   try {
     /*
      * No `filename`: passing one writes relative to this process's cwd, which is
@@ -196,7 +196,7 @@ async function pageShot(deps: AskDeps): Promise<string | undefined> {
     const shot = found.startsWith('/') ? found : dir ? join(dir, basename(found)) : '';
     if (!shot)
       return undefined;
-    return stageForSending(shot);
+    return stage ? stageForSending(shot) : shot;
   } catch {
     return undefined;
   }
@@ -295,11 +295,14 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
         need: z.enum(['captcha', 'login', 'payment', 'form-field', 'consent', 'other'])
             .describe('What kind of step this is.'),
         what: z.string().describe(
-            'What the user should do, concretely. It reaches them exactly as written, so write it in ' +
-            'Hebrew — they do not read English. e.g. "לסמן את התיבה של reCAPTCHA בתחתית הטופס" or ' +
+            (askManager()
+              ? 'What is needed, concretely, in Hebrew: it goes into your message to the manager. e.g. '
+              : 'What the user should do, concretely. It reaches them exactly as written, so write it in ' +
+                'Hebrew — they do not read English. e.g. ') + '"לסמן את התיבה של reCAPTCHA בתחתית הטופס" or ' +
             '"להיכנס עם חשבון הגוגל של Cloudflare".'),
         why: z.string().optional().describe(
             'Why you cannot do it yourself, in one line, in Hebrew like `what`. Skip it when it is obvious.'),
+        // With BROWSER_ASK_MANAGER set, both come back to the worker for its message to the manager, not to the owner.
         untilTextGone: z.string().optional().describe(
             'Text on the page now that will be gone once they are done, e.g. the challenge prompt.'),
         untilTextAppears: z.string().optional().describe(
@@ -332,9 +335,9 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
               `the tiles it names, type the characters, or the audio option). Only after ${CAPTCHA_ATTEMPTS} honest ` +
               `failed attempts call this again with \`attempts: ${CAPTCHA_ATTEMPTS}\`. The owner is never sent a CAPTCHA.`);
 
-        if (need === 'login') {
+        const here = need === 'login' || manager ? await probe(deps, '').catch(() => ({ url: '', present: false })) : undefined;
+        if (need === 'login' && here) {
           // A login that the store can do is never the owner's (21/12, Facebook): try it first.
-          const here = await probe(deps, '').catch(() => ({ url: '', present: false }));
           const untried = here.url ? untriedSignIn(here.url) : undefined;
           if (untried)
             throw new Error(
@@ -346,8 +349,8 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
 
         if (manager) {
           // Not the owner: a screenshot for the manager, taken by the worker's own browser, and the request in words.
-          const page = await probe(deps, '').catch(() => ({ url: '', present: false }));
-          const shot = await pageShot(deps);
+          const page = here ?? { url: '' };
+          const shot = await pageShot(deps, false); // nothing is sent from here, so no staging copy
           return (
                 `Not sent to the owner: on this machine nothing from the browser reaches them. Hand it to \`${manager}\` ` +
                 `now, with the company's \`tell\` (to: "${manager}"), in Hebrew: the site${page.url ? ` (${page.url})` : ''}, ` +
