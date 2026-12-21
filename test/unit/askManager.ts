@@ -41,17 +41,37 @@ console.log('  a CAPTCHA is refused until two attempts of the worker');
 await assert.rejects(ask.handle({ need: 'consent', what: 'לאשר עוגיות' }), /yours to handle/);
 console.log('  a consent banner is the worker\'s');
 
-for (const need of ['captcha', 'payment', 'form-field', 'other', 'login']) {
+// What only the owner can give: one card in the app, by the company's `ask`, with no screenshot and no link.
+const cards: Record<string, RegExp> = {
+  code: /headline: "קוד אימות מ-\u2060checkout\.stripe\.com"/,
+  approve: /headline: "אישור כניסה ל-\u2060checkout\.stripe\.com"\. question: .* options: \["בוצע"\]/,
+  payment: /headline: "פרטי תשלום ל-\u2060checkout\.stripe\.com"/,
+  login: /headline: "סיסמה ל-\u2060checkout\.stripe\.com".*browser_credentials_save/,
+  'form-field': /headline: "פרט חסר ל-\u2060checkout\.stripe\.com"/,
+};
+for (const [need, headline] of Object.entries(cards)) {
+  const shots = called.filter((n) => n === 'browser_take_screenshot').length;
+  const r = await ask.handle({ need, what: 'הקוד שהתקבל ב-SMS' });
+  assert.match(r, /company's `ask`/);
+  assert.match(r, headline);
+  assert.match(r, /no screenshot/);
+  assert.doesNotMatch(r, /tell\` \(to:/);
+  assert.equal(called.filter((n) => n === 'browser_take_screenshot').length, shots, `${need}: no screenshot taken`);
+}
+console.log('  what only the owner can give is one card in the app, with no screenshot');
+
+// The rest that is stuck: to the manager, with the worker's screenshot.
+for (const need of ['captcha', 'other']) {
   const r = await ask.handle({ need, what: 'משהו', attempts: 2 });
   assert.match(r, /Not sent to the owner/);
   assert.match(r, /to: "yoav"/);
   assert.match(r, /checkout\.stripe\.com/);
   assert.ok(r.includes(shotFile));
 }
-assert.equal(asked, 0, 'no message to the owner');
+assert.equal(asked, 0, 'no Telegram message to the owner');
 assert.equal(handoffs, 0, 'no phone link to the owner');
 assert.deepEqual(readdirSync(staging), [], 'nothing staged for sending');
-console.log('  the rest goes to the manager, with a screenshot, and nothing to the owner');
+console.log('  the rest goes to the manager, with a screenshot, and nothing from the browser to the owner');
 
 assert.match(INSTRUCTIONS, /never sent one/);
 assert.doesNotMatch(INSTRUCTIONS, /the moment you recognise one/);

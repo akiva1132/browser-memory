@@ -27,10 +27,11 @@ function managerAsk(manager: string): string {
     'the tiles it names, type the characters, try the audio option. The owner is never sent one. After two ' +
     `honest failures, \`browser_ask_user\` with \`need: "captcha", attempts: 2\` hands it to \`${manager}\`.\n\n` +
     'A cookie banner, terms or a permission prompt is yours too: take the smallest choice that lets you continue.\n\n' +
-    'What is genuinely not yours: a card number, a two-factor code you have no way to obtain, and a form field ' +
-    'whose correct value is not knowable from the page. Do not guess at those; call `browser_ask_user`. Nothing ' +
-    `from this browser reaches the owner: it tells you how to hand the step to \`${manager}\` (\`tell\`, with ` +
-    'a screenshot), who decides whether the owner is needed. Meanwhile carry on with what does not depend on it.';
+    'What is genuinely the owner\'s: a code sent to them, an approval in a site\'s app on their phone, card ' +
+    'details, a password the store does not have, and a form value not knowable from the page. Do not guess at ' +
+    'those; call `browser_ask_user` with that need. It tells you how to ask the owner with one card in the company ' +
+    'app: one value or one tap, never a screenshot or this browser. Anything else stuck goes to `' + manager + '`. ' +
+    'Meanwhile carry on with what does not depend on it.';
 }
 
 const OWNER_ASK =
