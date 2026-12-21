@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { LocalTool } from '../types.ts';
 import type { HandoffCreated, HandoffView, HqHandoffs } from '../gateway/hq.ts';
 import { bodyOf } from '../lib/toolResult.ts';
+import { untriedSignIn } from './credentials.ts';
 import type { ToolResult } from '../lib/toolResult.ts';
 export type { ToolResult };
 
@@ -250,7 +251,9 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
         'done it.\n\n' +
         'Use it the moment you recognise one, rather than after failing:\n' +
         `- ${NEEDS.captcha} — but try it yourself first; escalate after two failed attempts\n` +
-        `- ${NEEDS.login} — only once \`browser_credentials_list\` shows nothing stored for the site\n` +
+        `- ${NEEDS.login} — only after checking you are not already signed in, and after \`browser_credentials_fill\` ` +
+        `with a stored password was tried (refused until then). Ask for what the store cannot give: a 2FA code, ` +
+        `an approval on the phone, or a password the site rejected\n` +
         `- ${NEEDS.payment} — never type a card number yourself\n` +
         `- ${NEEDS['form-field']} — a plausible guess in a real form is worse than a question\n` +
         `- ${NEEDS.consent}\n\n` +
@@ -297,6 +300,18 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
             MAX_TIMEOUT_S, Math.max(5, Number(args['timeoutSeconds']) || DEFAULT_TIMEOUT_S));
         if (!what)
           throw new Error('`what` must say what the user should do.');
+
+        if (need === 'login') {
+          // A login that the store can do is never the owner's (21/12, Facebook): try it first.
+          const here = await probe(deps, '').catch(() => ({ url: '', present: false }));
+          const untried = here.url ? untriedSignIn(here.url) : undefined;
+          if (untried)
+            throw new Error(
+                `A password for ${untried} is stored and this session has not tried it. Before asking the user: ` +
+                `check whether you are already signed in (open the site's home page), then fill the form with ` +
+                `\`browser_credentials_fill\` and submit it. Ask only for what the store cannot give: a 2FA code, ` +
+                `an approval on their phone, or a password the site rejected.`);
+        }
 
         // Without this the user is being asked about a page they cannot see:
         // the agent's tab is deliberately not the one they are reading.

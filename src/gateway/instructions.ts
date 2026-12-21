@@ -33,6 +33,15 @@ export const INSTRUCTIONS =
   'driving the UI. `domain_interface` lists the endpoints each site has been observed calling.\n\n' +
   'Sessions here persist and accumulate. Earlier agents leave behind lessons, procedures and a map ' +
   'of each site\'s API; you are expected to read what is there and add to it.\n\n' +
+  'Those sessions are shared by every worker and are meant to last weeks, like on the owner\'s phone. ' +
+  'Never end one: no logout URL, no `clearCookies`, no clearing a real site\'s storage. The gateway ' +
+  'refuses those calls; for a logged-out view use a separate `browser.newContext()`.\n\n' +
+  'A login page is not yet a reason to ask. In this order: (1) open the site\'s home page, since you may ' +
+  'already be signed in and only the deep link bounced; (2) `browser_credentials_list`, and ' +
+  '`browser_credentials_fill` with what is stored; (3) a `googleAccount`, through "Sign in with Google". ' +
+  'Only then `browser_ask_user`, and ask for exactly what is missing (a 2FA code, an approval on the ' +
+  'phone, a password the site rejected). `browser_ask_user` with need "login" is refused while a stored ' +
+  'password for the site has not been tried.\n\n' +
   'A sign-in is not automatically a dead end. Check `browser_credentials_list` first: if the site is ' +
   'there, `browser_credentials_fill` types the stored username and password into the fields you name ' +
   'and you carry on alone. If a `googleAccount` is stored, use the "Sign in with Google" button and ' +

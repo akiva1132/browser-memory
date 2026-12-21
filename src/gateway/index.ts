@@ -30,6 +30,7 @@ import type { Remembered } from '../browser/repeat.ts';
 import { askUserTools } from '../browser/askUser.ts';
 import { hqHandoffs, hqSocket } from './hq.ts';
 import { credentialTools } from '../browser/credentials.ts';
+import { sessionHazard } from '../browser/sessionGuard.ts';
 import { explainFindings, reviewProcedureCode } from '../procedures/codeReview.ts';
 import { redactCode } from '../lib/redact.ts';
 import { projectRoot } from '../lib/roots.ts';
@@ -333,6 +334,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
     });
     done(result.isError ? 'error' : 'ok', 'procedure');
     return result;
+  }
+
+  // Before the browser sees it: a call that would sign the shared profile out of a site (21/12, task 3533).
+  const hazard = sessionHazard(name, args, currentDomain());
+  if (hazard) {
+    done('refused', 'would end a session');
+    return failure(hazard);
   }
 
   let result: ToolResult;

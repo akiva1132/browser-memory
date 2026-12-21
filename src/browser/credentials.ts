@@ -109,6 +109,23 @@ function lookup(vault: Vault, hostOrUrl: string): { key: string; entry: Entry } 
   return undefined;
 }
 
+/**
+ * Sites this session has already typed a stored password into. `browser_ask_user`
+ * with need "login" is refused until the stored sign-in was tried: on 21/12 a
+ * worker asked the owner to log in to Facebook from the phone while the password
+ * was sitting in the store, and the owner's answer was that this should never
+ * reach him.
+ */
+const tried = new Set<string>();
+
+/** The store key of a site whose stored password this session has not typed yet, or undefined. */
+export function untriedSignIn(hostOrUrl: string): string | undefined {
+  const found = lookup(read(), hostOrUrl);
+  if (!found || !found.entry.password || tried.has(found.key))
+    return undefined;
+  return found.key;
+}
+
 /** Where the browser currently is, so the agent does not have to tell us. */
 async function currentHost(deps: CredentialDeps): Promise<string> {
   try {
@@ -269,6 +286,8 @@ export function credentialTools(deps: CredentialDeps): LocalTool[] {
         const gap = missing.length
           ? `\n\nNot stored: ${missing.join(', ')}. Ask the user and save it before retrying.`
           : '';
+        if (filled.includes('password'))
+          tried.add(key);
         if (!filled.length)
           return `Nothing to fill for ${key} — ${missing.join(' and ')} not stored.${note}`;
         return `Filled from the store for ${key}: ${filled.join(', ')}.\n\n` +
