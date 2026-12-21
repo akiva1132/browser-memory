@@ -65,9 +65,10 @@ export type AskDelivery = { ok: true } | { ok: false; reason: string };
 
 /**
  * Who gets what a worker cannot do, instead of the owner (agent-company task 3533, 21/12/2026: the owner, sent a Stripe
- * CAPTCHA on Telegram: «לא רוצה לגעת בדפדפן המזויין הזה יותר… תסתדר עם זה לבד כמו שצריך לדבר עם המנהל»). Set, nothing
- * reaches the owner from here: no message, no screenshot, no phone link. The worker solves a CAPTCHA and a consent banner
- * itself, and hands the rest to this identity (`tell`), who decides whether the owner is needed. Unset, the owner is asked.
+ * CAPTCHA on Telegram: «לא רוצה לגעת בדפדפן המזויין הזה יותר… תסתדר עם זה לבד כמו שצריך לדבר עם המנהל»). Set, this
+ * code sends the owner nothing: no message, no screenshot, no phone link. The worker solves a CAPTCHA and a consent banner
+ * itself; what only the owner can give is one card in the company app (`ownerCard`); the rest goes to this identity (`tell`).
+ * Unset, the owner is asked as before.
  */
 export const askManager = (): string => (process.env['BROWSER_ASK_MANAGER'] ?? '').trim();
 
@@ -268,24 +269,26 @@ const OWNER_NEEDS = new Set(['code', 'approve', 'payment', 'login', 'form-field'
 export function ownerCard(need: string, url: string, what: string): string {
   let site = '';
   try { site = new URL(url).hostname.replace(/^www\./, ''); } catch { /* no page */ }
-  const at = site ? `\u2060${site}` : 'האתר';
+  // Hebrew around a foreign name: a word joiner after the hyphen, so the line does not break there (copy guide, rule 8).
+  const named = (pre: string, bare: string) => site ? `${pre}-\u2060${site}` : bare;
   const card: Record<string, { headline: string; options?: string[] }> = {
-    code: { headline: `קוד אימות מ-${at}` },
-    approve: { headline: `אישור כניסה ל-${at}`, options: ['בוצע'] },
-    payment: { headline: `פרטי תשלום ל-${at}` },
-    login: { headline: `סיסמה ל-${at}` },
-    'form-field': { headline: `פרט חסר ל-${at}` },
+    code: { headline: `קוד אימות ${named('מ', '')}`.trim() },
+    approve: { headline: site ? `אישור באפליקציה של ${site}` : 'אישור באפליקציה', options: ['סיום'] },
+    payment: { headline: `פרטי תשלום ${named('ל', '')}`.trim() },
+    login: { headline: `סיסמה ${named('ל', '')}`.trim() },
+    'form-field': { headline: `פרט חסר ${named('ב', '')}`.trim() },
   };
   const c = card[need] ?? card['form-field']!;
   return (
     `This one is the owner's. Ask with the company's \`ask\` now, and nothing else: no \`tell\`, no screenshot, no ` +
-    `link to this browser. headline: "${c.headline}". question: one short line in Hebrew, gender-neutral, saying ` +
+    `link to this browser. headline, copied exactly (it may hold an invisible joiner): "${c.headline}". question: one short line in Hebrew, gender-neutral, saying ` +
     `exactly what to give (from your \`what\`: ${what}), not how you got here.` +
     (c.options ? ` options: ${JSON.stringify(c.options)}.` : ' No options: the answer is the value they type.') +
     ` blocking: true. Leave this tab where it is. The answer comes back as a message: ` +
-    (need === 'approve' ? 'reload or wait for the page to move on, ' : 'type it into the page yourself (`browser_type`), ') +
+    (need === 'approve' ? 'reload or wait for the page to move on, ' :
+      need === 'login' ? 'save it with `browser_credentials_save` first, then sign in with `browser_credentials_fill`, ' :
+      'type it into the page yourself (`browser_type`), ') +
     `then carry on alone. Never repeat a value they gave in a reply or a message` +
-    (need === 'login' ? '; save the password with `browser_credentials_save`' : '') +
     `. If a code expired before it arrived, have the page send a new one and ask once more.`
   );
 }

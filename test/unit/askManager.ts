@@ -12,7 +12,8 @@ process.env['BROWSER_ASK_MANAGER'] = 'yoav';
 const staging = mkdtempSync(join(tmpdir(), 'ask-staging-'));
 process.env['BROWSER_ASK_MEDIA_DIR'] = staging;
 process.env['BROWSER_CREDENTIALS_FILE'] = join(mkdtempSync(join(tmpdir(), 'ask-manager-')), 'vault.json');
-const { askUserTools } = await import('../../src/browser/askUser.ts');
+const { askUserTools, ownerCard } = await import('../../src/browser/askUser.ts');
+const { hideTyped } = await import('../../src/lib/audit.ts');
 const { INSTRUCTIONS } = await import('../../src/gateway/instructions.ts');
 import type { ToolResult } from '../../src/lib/toolResult.ts';
 
@@ -43,11 +44,11 @@ console.log('  a consent banner is the worker\'s');
 
 // What only the owner can give: one card in the app, by the company's `ask`, with no screenshot and no link.
 const cards: Record<string, RegExp> = {
-  code: /headline: "קוד אימות מ-\u2060checkout\.stripe\.com"/,
-  approve: /headline: "אישור כניסה ל-\u2060checkout\.stripe\.com"\. question: .* options: \["בוצע"\]/,
-  payment: /headline: "פרטי תשלום ל-\u2060checkout\.stripe\.com"/,
-  login: /headline: "סיסמה ל-\u2060checkout\.stripe\.com".*browser_credentials_save/,
-  'form-field': /headline: "פרט חסר ל-\u2060checkout\.stripe\.com"/,
+  code: /"קוד אימות מ-\u2060checkout\.stripe\.com"/,
+  approve: /"אישור באפליקציה של checkout\.stripe\.com"\. question: .* options: \["סיום"\]/,
+  payment: /"פרטי תשלום ל-\u2060checkout\.stripe\.com"/,
+  login: /"סיסמה ל-\u2060checkout\.stripe\.com".*browser_credentials_save.*browser_credentials_fill/,
+  'form-field': /"פרט חסר ב-\u2060checkout\.stripe\.com"/,
 };
 for (const [need, headline] of Object.entries(cards)) {
   const shots = called.filter((n) => n === 'browser_take_screenshot').length;
@@ -72,6 +73,21 @@ assert.equal(asked, 0, 'no Telegram message to the owner');
 assert.equal(handoffs, 0, 'no phone link to the owner');
 assert.deepEqual(readdirSync(staging), [], 'nothing staged for sending');
 console.log('  the rest goes to the manager, with a screenshot, and nothing from the browser to the owner');
+
+// No page address: Hebrew headlines, with no hyphen hanging off nothing.
+for (const need of ['code', 'approve', 'payment', 'login', 'form-field']) {
+  const h = /copied exactly[^"]*"([^"]*)"/.exec(ownerCard(need, '', 'x'))![1]!;
+  assert.doesNotMatch(h, /-/, need);
+  assert.doesNotMatch(h, /האתר/, need);
+}
+console.log('  without a page address the headline is plain Hebrew');
+
+// What is typed is not kept in the audit log: it can be the owner's code, password or card.
+assert.deepEqual(hideTyped('browser_type', { ref: 'e1', text: '4580123412341234' }), { ref: 'e1', text: '«typed, 16 chars»' });
+assert.deepEqual(hideTyped('browser_fill_form', { fields: [{ name: 'cvv', value: '123' }] }), { fields: [{ name: 'cvv', value: '«typed, 3 chars»' }] });
+assert.equal((hideTyped('browser_credentials_save', { domain: 'x', password: 'pw' }) as { password: string }).password, '«typed, 2 chars»');
+assert.deepEqual(hideTyped('browser_click', { ref: 'e2' }), { ref: 'e2' });
+console.log('  typed values are hidden in the audit log');
 
 assert.match(INSTRUCTIONS, /never sent one/);
 assert.doesNotMatch(INSTRUCTIONS, /the moment you recognise one/);
