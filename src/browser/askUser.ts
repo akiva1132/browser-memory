@@ -65,9 +65,10 @@ export type AskDelivery = { ok: true } | { ok: false; reason: string };
 
 /**
  * Who gets what a worker cannot do, instead of the owner (agent-company task 3533, 21/12/2026: the owner, sent a Stripe
- * CAPTCHA on Telegram: «לא רוצה לגעת בדפדפן המזויין הזה יותר… תסתדר עם זה לבד כמו שצריך לדבר עם המנהל»). Set, nothing
- * reaches the owner from here: no message, no screenshot, no phone link. The worker solves a CAPTCHA and a consent banner
- * itself, and hands the rest to this identity (`tell`), who decides whether the owner is needed. Unset, the owner is asked.
+ * CAPTCHA on Telegram: «לא רוצה לגעת בדפדפן המזויין הזה יותר… תסתדר עם זה לבד כמו שצריך לדבר עם המנהל»). Set, this
+ * code sends the owner nothing: no message, no screenshot, no phone link. The worker solves a CAPTCHA and a consent banner
+ * itself; what only the owner can give is one card in the company app (`ownerCard`); the rest goes to this identity (`tell`).
+ * Unset, the owner is asked as before.
  */
 export const askManager = (): string => (process.env['BROWSER_ASK_MANAGER'] ?? '').trim();
 
@@ -82,6 +83,8 @@ const MAX_TIMEOUT_S = 900;
 const NEEDS = {
   captcha: 'a CAPTCHA or "I am not a robot" challenge',
   login: 'a sign-in, including SSO and two-factor',
+  code: 'a code sent to the owner (SMS, email or an authenticator app)',
+  approve: 'an approval the site waits for in its app on the owner\'s phone',
   payment: 'card or payment details',
   'form-field': 'a form field whose correct value is not knowable from the page',
   consent: 'a cookie banner, terms acceptance or permission prompt',
@@ -92,6 +95,8 @@ const NEEDS = {
 const NEEDS_HE: Record<keyof typeof NEEDS, string> = {
   captcha: 'אימות "אני לא רובוט"',
   login: 'כניסה לחשבון, כולל אימות דו-שלבי',
+  code: 'קוד אימות',
+  approve: 'אישור באפליקציה של האתר',
   payment: 'פרטי כרטיס או תשלום',
   'form-field': 'שדה בטופס שאי אפשר לדעת מהדף מה למלא בו',
   consent: 'אישור עוגיות, תנאים או הרשאה',
@@ -252,6 +257,42 @@ async function waitForOthersLogin(
     `you are probably signed in. Only if you are not, call this again.`;
 }
 
+/** What only the owner can give, asked as one card in the company app: one field or one button, no screen and no picture. */
+const OWNER_NEEDS = new Set(['code', 'approve', 'payment', 'login', 'form-field']);
+
+/**
+ * The card for a step only the owner can do (agent-company task 3533, 21/12/2026): «אני לא נגד שבקשות בדפדפן יגיעו אליי… מה
+ * שאני התכוונתי זה למזער… אבל צריך עדיין להשאיר את האפשרות הטכנית… עם טכנולוגיה אחרת». Not this browser in front of him: the
+ * company's `ask`, with exactly the value or the tap needed. He answers in the app, the worker types it here and carries on.
+ * Its text follows the app's copy guide: short, gender-neutral, a button as an action noun, a word joiner after ב/ל/מ.
+ */
+export function ownerCard(need: string, url: string, what: string): string {
+  let site = '';
+  try { site = new URL(url).hostname.replace(/^www\./, ''); } catch { /* no page */ }
+  // Hebrew around a foreign name: a word joiner after the hyphen, so the line does not break there (copy guide, rule 8).
+  const named = (pre: string, bare: string) => site ? `${pre}-\u2060${site}` : bare;
+  const card: Record<string, { headline: string; options?: string[] }> = {
+    code: { headline: `קוד אימות ${named('מ', '')}`.trim() },
+    approve: { headline: site ? `אישור באפליקציה של ${site}` : 'אישור באפליקציה', options: ['סיום'] },
+    payment: { headline: `פרטי תשלום ${named('ל', '')}`.trim() },
+    login: { headline: `סיסמה ${named('ל', '')}`.trim() },
+    'form-field': { headline: `פרט חסר ${named('ב', '')}`.trim() },
+  };
+  const c = card[need] ?? card['form-field']!;
+  return (
+    `This one is the owner's. Ask with the company's \`ask\` now, and nothing else: no \`tell\`, no screenshot, no ` +
+    `link to this browser. headline, copied exactly (it may hold an invisible joiner): "${c.headline}". question: one short line in Hebrew, gender-neutral, saying ` +
+    `exactly what to give (from your \`what\`: ${what}), not how you got here.` +
+    (c.options ? ` options: ${JSON.stringify(c.options)}.` : ' No options: the answer is the value they type.') +
+    ` blocking: true. Leave this tab where it is. The answer comes back as a message: ` +
+    (need === 'approve' ? 'reload or wait for the page to move on, ' :
+      need === 'login' ? 'save it with `browser_credentials_save` first, then sign in with `browser_credentials_fill`, ' :
+      'type it into the page yourself (`browser_type`), ') +
+    `then carry on alone. Never repeat a value they gave in a reply or a message` +
+    `. If a code expired before it arrived, have the page send a new one and ask once more.`
+  );
+}
+
 export function askUserTools(deps: AskDeps): LocalTool[] {
   const manager = askManager();
   return [
@@ -259,12 +300,13 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
       name: 'browser_ask_user',
       title: manager ? `Hand a step you cannot do to ${manager}` : 'Stop and ask the person to do this part',
       description: manager ?
-        `For a step that is not yours to do. On this machine nothing from the browser reaches the owner: no ` +
-        `message, no screenshot, no link. A CAPTCHA and a consent banner are yours (the CAPTCHA is refused until ` +
-        `\`attempts: ${CAPTCHA_ATTEMPTS}\`). For the rest (a 2FA code you cannot get, card details, a form value ` +
-        `not knowable from the page, a login the stored credentials did not cover) this takes a screenshot and tells ` +
-        `you how to hand it to \`${manager}\` with \`tell\`, who decides whether the owner is needed. A login is ` +
-        `refused while a stored password was not tried.` :
+        `For a step that is not yours to do. Nothing from this browser is shown to the owner: no screenshot, no ` +
+        `link. A CAPTCHA and a consent banner are yours (the CAPTCHA is refused until \`attempts: ${CAPTCHA_ATTEMPTS}\`). ` +
+        `What only the owner can give (\`code\`: a 2FA or SMS code; \`approve\`: a tap in the site's app on their ` +
+        `phone; \`payment\`: card details; \`login\`: a password the store does not have or the site rejected; ` +
+        `\`form-field\`: a value not knowable from the page) becomes one card in the company app, which this tells you ` +
+        `how to ask. Anything else stuck (a CAPTCHA after ${CAPTCHA_ATTEMPTS} attempts, a page that does not work) goes ` +
+        `to \`${manager}\`, with a screenshot. A login is refused while a stored password was not tried.` :
         'Hand control to the user for a step that is not yours to do, then carry on when they have ' +
         'done it.\n\n' +
         'Use it the moment you recognise one, rather than after failing:\n' +
@@ -292,7 +334,7 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
             'take a snapshot, and ask again if the step is still not done.\n\n') +
         'Say what you need in plain language, as if to someone who cannot see your reasoning.',
       schema: {
-        need: z.enum(['captcha', 'login', 'payment', 'form-field', 'consent', 'other'])
+        need: z.enum(['captcha', 'login', 'code', 'approve', 'payment', 'form-field', 'consent', 'other'])
             .describe('What kind of step this is.'),
         what: z.string().describe(
             (askManager()
@@ -346,6 +388,9 @@ export function askUserTools(deps: AskDeps): LocalTool[] {
                 `\`browser_credentials_fill\` and submit it. Ask only for what the store cannot give: a 2FA code, ` +
                 `an approval on their phone, or a password the site rejected.`);
         }
+
+        if (manager && OWNER_NEEDS.has(need))
+          return ownerCard(need, here?.url ?? '', what);
 
         if (manager) {
           // Not the owner: a screenshot for the manager, taken by the worker's own browser, and the request in words.

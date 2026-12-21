@@ -59,6 +59,22 @@ function summarize(value: unknown): unknown {
   return value;
 }
 
+/**
+ * Values typed into a page are not kept: since the owner gives a code, a password or card details by a card in the company app
+ * and the worker types it (agent-company task 3533), what is typed can be exactly that. Their length stays, for the shape of a session.
+ */
+export function hideTyped(tool: string, args: unknown): unknown {
+  if (!args || typeof args !== 'object') return args;
+  const a = { ...(args as Record<string, unknown>) };
+  const hide = (v: unknown) => `«typed, ${String(v ?? '').length} chars»`;
+  if (tool === 'browser_type' && 'text' in a) a['text'] = hide(a['text']);
+  if (tool === 'browser_credentials_save' && 'password' in a) a['password'] = hide(a['password']);
+  if (tool === 'browser_fill_form' && Array.isArray(a['fields']))
+    a['fields'] = (a['fields'] as unknown[]).map((f) => f && typeof f === 'object' && 'value' in (f as object)
+      ? { ...(f as Record<string, unknown>), value: hide((f as Record<string, unknown>)['value']) } : f);
+  return a;
+}
+
 export class AuditLog {
   private readonly _file: JsonlFile;
   private readonly _session: string;
@@ -77,7 +93,7 @@ export class AuditLog {
       ...event,
       ...(args === undefined ? {} : { args }),
     });
-    let line = write(event.args === undefined ? undefined : summarize(event.args));
+    let line = write(event.args === undefined ? undefined : summarize(hideTyped(event.tool, event.args)));
     /*
      * One record, one write, and small enough that the kernel keeps it that
      * way. Every gateway on the machine appends to this same file, and while
