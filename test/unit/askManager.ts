@@ -4,7 +4,7 @@
  * worker's, and the rest goes to the manager: no message, no screenshot and no phone link to the owner.
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,12 +16,15 @@ const { askUserTools } = await import('../../src/browser/askUser.ts');
 const { INSTRUCTIONS } = await import('../../src/gateway/instructions.ts');
 import type { ToolResult } from '../../src/lib/toolResult.ts';
 
+// A real file, so a staging copy would succeed if it were made.
+const shotFile = join(mkdtempSync(join(tmpdir(), 'ask-shot-')), 'shot-1.png');
+writeFileSync(shotFile, 'png');
 const text = (value: string): ToolResult => ({ content: [{ type: 'text', text: value }] });
 const called: string[] = [];
 const call = async (name: string, args: Record<string, unknown>): Promise<ToolResult> => {
   called.push(name);
   if (name === 'browser_evaluate') return text(String(args['function']).includes('probe:') ? '"probe:https://checkout.stripe.com/pay marker:false"' : '"at:x"');
-  if (name === 'browser_take_screenshot') return text('Saved (/tmp/shot-1.png)');
+  if (name === 'browser_take_screenshot') return text(`Saved (${shotFile})`);
   return text('ok');
 };
 let asked = 0;
@@ -43,7 +46,7 @@ for (const need of ['captcha', 'payment', 'form-field', 'other', 'login']) {
   assert.match(r, /Not sent to the owner/);
   assert.match(r, /to: "yoav"/);
   assert.match(r, /checkout\.stripe\.com/);
-  assert.match(r, /\/tmp\/shot-1\.png/);
+  assert.ok(r.includes(shotFile));
 }
 assert.equal(asked, 0, 'no message to the owner');
 assert.equal(handoffs, 0, 'no phone link to the owner');
