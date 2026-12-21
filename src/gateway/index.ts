@@ -285,6 +285,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
   }
   if (local) {
     if (name === 'procedure_save') {
+      // A procedure runs later with no gateway check of its own: refused here like the call it would make.
+      const ends = sessionHazard('browser_evaluate', { function: String(args['code'] ?? '') }, String(args['origin'] ?? ''));
+      if (ends) {
+        done('refused', 'would end a session');
+        return failure(`Not saved. ${ends}`);
+      }
       // Reviewed and shown as the bytes that will actually be stored and run.
       // Previously the raw argument was reviewed and displayed while a
       // redacted variant was saved, so the user approved one thing and a
@@ -327,6 +333,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
         `${procedure.consecutiveFailures} runs, most recently on ${procedure.lastRun}. ` +
         `Do the work directly, and if you find the correct version, save it with procedure_save ` +
         `under the same name.`);
+    }
+    // One saved before the guard existed still ends nobody's session.
+    const ends = sessionHazard('browser_evaluate', { function: procedure.code }, procedure.domain);
+    if (ends) {
+      done('refused', 'would end a session');
+      return failure(`\`${procedure.name}\` was not run. ${ends}`);
     }
     const result = await runProcedure(procedure, args, {
       call: callUpstream,

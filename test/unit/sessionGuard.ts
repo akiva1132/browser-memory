@@ -35,3 +35,25 @@ assert.equal(run(`async (page) => { return page.url(); }`, 'facebook.com'), unde
 assert.equal(sessionHazard('browser_click', { element: 'Log out' }), undefined);
 
 console.log('sessionGuard: ok');
+
+// ── after the review ─────────────────────────────────────────────────────────
+// A profile-wide wipe is never local, whatever page it runs on.
+assert.ok(run(`async (page) => { await page.context().clearCookies(); await p.goto('http://localhost:3000/'); }`), 'clearCookies() with no filter');
+assert.ok(sessionHazard('browser_evaluate', { function: '() => 1; Network.clearBrowserCookies' }, 'localhost'));
+// A named real site from a local page.
+assert.ok(run(`async (page) => { await page.context().clearCookies({ domain: '.facebook.com' }); }`, 'localhost'));
+assert.ok(run(`async (page) => { await page.context().clearCookies({ domain: /facebook\\.com$/ }); }`, 'localhost'));
+assert.equal(run(`async (page) => { await page.context().clearCookies({ domain: 'localhost' }); }`, 'localhost'), undefined);
+// newContext does not excuse clearing the shared one.
+assert.ok(run(`async (page) => { const c = await page.context().browser().newContext(); await page.context().clearCookies({domain:'.x.com'}); }`));
+// Relative sign-out paths, as in the audit log of 27/09.
+assert.ok(sessionHazard('browser_evaluate', { function: "async () => { await fetch('/api/customer/logout', { method: 'POST' }); }" }, 'sendychat.app'));
+assert.ok(sessionHazard('browser_evaluate', { function: "() => { location.href = '/logout'; }" }, 'github.com'));
+assert.ok(sessionHazard('browser_evaluate', { function: "() => fetch('/account?action=logout')" }, 'example.com'));
+assert.equal(sessionHazard('browser_evaluate', { function: "() => fetch('/api/logout')" }, 'localhost'), undefined);
+// Comments are not code; Tailscale and bare machine names are local.
+assert.equal(run(`async (page) => { // never clearCookies( here\n return page.url(); }`, 'facebook.com'), undefined);
+assert.equal(sessionHazard('browser_navigate', { url: 'http://100.121.121.85:8080/logout' }), undefined);
+assert.equal(sessionHazard('browser_navigate', { url: 'http://devbox:8080/logout' }), undefined);
+
+console.log('sessionGuard (review): ok');

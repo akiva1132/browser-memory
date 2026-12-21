@@ -15,11 +15,14 @@
  * audited like any other.
  */
 
-/** Hosts where clearing state ends nobody's session: our own dev servers. */
-const LOCAL = /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|[^/]*\.local)$/i;
+/** Hosts where clearing state ends nobody's session: our own dev servers (also on Tailscale, or a bare machine name). */
+const LOCAL = /^(localhost|[a-z0-9-]+|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|[^/]*\.local)$/i;
 
-/** A sign-out URL: a path segment or query key /logout, /log_out, /signout, /sign-out, ?logout=… */
-const SIGN_OUT_URL = /[/?&](log[-_]?out|sign[-_]?out|log[-_]?off)(?=$|[/?#&=.])/i;
+/** A sign-out path segment or query value: /logout, /log_out, /signout, /sign-out, ?logout=…, ?action=logout. */
+const SIGN_OUT = String.raw`(log[-_]?out|sign[-_]?out|log[-_]?off)`;
+const SIGN_OUT_URL = new RegExp(String.raw`([/?&]|=)${SIGN_OUT}(?=$|[/?#&=.])`, 'i');
+/** The same as a relative URL in code: fetch('/api/logout'), location.href = '/logout', '?action=logout'. */
+const SIGN_OUT_PATH = new RegExp(String.raw`['"\x60]([/?][^'"\x60\s]*?)?([/?&]|=)${SIGN_OUT}(?=['"\x60/?#&=.])`, 'i');
 
 /** Code that wipes cookies or site storage of the shared profile. */
 const WIPES: Array<[RegExp, string]> = [
@@ -32,11 +35,18 @@ const WIPES: Array<[RegExp, string]> = [
   [/document\.cookie\s*=[^;\n]*(expires=Thu, 01 Jan 1970|max-age=0)/i, 'expiring cookies via document.cookie'],
 ];
 
+/** Wipes the whole profile at once, whatever page the code runs on: never local. */
+const PROFILE_WIDE = /clearCookies\s*\(\s*\)|Network\.clearBrowserCookies|Storage\.clearCookies/;
+
 /** The explicit, audited way through, for a sign-out the owner asked for. */
 const DELIBERATE = /end-session:\s*\S/;
 
-/** `newContext()` is a separate, empty profile: clearing it touches no one's session. */
+/** `newContext()` is a separate, empty profile; code that never touches the shared one (`page.context()`, `contexts()`) clears nobody's session. */
 const ISOLATED = /\.newContext\s*\(/;
+const SHARED = /page\.context\s*\(\s*\)\s*\.\s*clear|=\s*page\.context\s*\(\s*\)\s*;|\.contexts\s*\(\s*\)|newCDPSession/;
+
+/** Comments are not code: `// clearCookies(...)` in a note does not run. */
+const stripComments = (code: string): string => code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
 
 function hostOf(url: string): string {
   try { return new URL(url).hostname; } catch { return ''; }
@@ -56,6 +66,7 @@ const INSTEAD =
   '- to see a site logged out, or to start from a clean slate, use a separate context: ' +
   '`const ctx = await page.context().browser().newContext(); const p = await ctx.newPage(); … await ctx.close();` ' +
   '(it has no cookies and shares nothing with the profile);\n' +
+  '- for a local dev server, clear only its own cookies: `clearCookies({ domain: \'localhost\' })`;\n' +
   '- a login form stuck on a remembered profile tile: pick "use another profile" on the page, or ask with ' +
   '`browser_ask_user`; do not clear the site\'s cookies;\n' +
   '- if the owner asked for a sign-out (to switch accounts), add `// end-session: <what they asked>` to the code ' +
@@ -63,7 +74,8 @@ const INSTEAD =
 
 /**
  * Why this call must not run as written, or undefined when it may.
- * `name` and `args` are the upstream tool call exactly as the agent sent it.
+ * `name` and `args` are the upstream tool call exactly as the agent sent it; `currentHost` is the page it runs on.
+ * A click on a "Log out" button is not caught here: only the instructions cover it.
  */
 export function sessionHazard(name: string, args: Record<string, unknown>, currentHost = ''): string | undefined {
   if (name === 'browser_navigate' || name === 'browser_tabs') {
@@ -74,16 +86,30 @@ export function sessionHazard(name: string, args: Record<string, unknown>, curre
   }
   if (name !== 'browser_run_code_unsafe' && name !== 'browser_evaluate')
     return undefined;
-  const code = String(args['code'] ?? args['function'] ?? '');
-  if (!code || DELIBERATE.test(code) || ISOLATED.test(code))
+  const raw = String(args['code'] ?? args['function'] ?? '');
+  if (!raw || DELIBERATE.test(raw))
+    return undefined;
+  const code = stripComments(raw);
+  if (ISOLATED.test(code) && !SHARED.test(code))
     return undefined;
   const external = urlsIn(code).filter(u => !LOCAL.test(hostOf(u)));
-  // Code about our own dev servers only (named in it, or the page it runs on) clears nobody's session.
-  if (!external.length && (MENTIONS_LOCAL.test(code) || LOCAL.test(currentHost)))
-    return undefined;
+  // Code about our own dev servers only (named in it, or the page it runs on) clears nobody's session,
+  // unless it wipes the whole profile at once.
+  const local = !external.length && (MENTIONS_LOCAL.test(code) || LOCAL.test(currentHost));
   const signOut = external.find(u => SIGN_OUT_URL.test(u));
   if (signOut)
     return `Not run: the code opens ${signOut}, which signs the shared browser out of ${hostOf(signOut)}.\n\n${INSTEAD}`;
+  if (!local && SIGN_OUT_PATH.test(code))
+    return `Not run: the code calls a sign-out path (${SIGN_OUT_PATH.exec(code)![0].slice(1)})` +
+      `${currentHost ? ` on ${currentHost}` : ''}, which signs the shared browser out of the site.\n\n${INSTEAD}`;
+  if (PROFILE_WIDE.test(code))
+    return `Not run: \`${PROFILE_WIDE.exec(code)![0]}\` deletes the cookies of every site in the shared browser at once.\n\n${INSTEAD}`;
+  // clearCookies({ domain: '.facebook.com' }) from a local page still clears Facebook.
+  const named = /clearCookies\s*\(\s*\{[^}]*domain\s*:\s*['"`/]([^'"`/$]+)/.exec(code)?.[1]?.replace(/\\/g, '').replace(/^\./, '');
+  if (named && !LOCAL.test(named))
+    return `Not run: \`clearCookies\` on ${named} would delete that site's stored session in the shared browser.\n\n${INSTEAD}`;
+  if (local)
+    return undefined;
   const hit = WIPES.find(([re]) => re.test(code));
   if (hit)
     return `Not run: \`${hit[1]}\` would delete the stored session of a site in the shared browser.\n\n${INSTEAD}`;
