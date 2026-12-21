@@ -33,12 +33,17 @@ export const INSTRUCTIONS =
   'driving the UI. `domain_interface` lists the endpoints each site has been observed calling.\n\n' +
   'Sessions here persist and accumulate. Earlier agents leave behind lessons, procedures and a map ' +
   'of each site\'s API; you are expected to read what is there and add to it.\n\n' +
-  'A sign-in is not automatically a dead end. Check `browser_credentials_list` first: if the site is ' +
-  'there, `browser_credentials_fill` types the stored username and password into the fields you name ' +
-  'and you carry on alone. If a `googleAccount` is stored, use the "Sign in with Google" button and ' +
-  'pick that account at the chooser rather than typing anything. Only when nothing is stored do you ' +
-  'ask — and then save what you are given with `browser_credentials_save`, so the next agent is not ' +
-  'asked the same question. Never repeat a password back in your reply.\n\n' +
+  'Those sessions are shared by every worker and are meant to last weeks, like on the owner\'s phone. ' +
+  'Never end one: no logout URL, no `clearCookies`, no clearing a real site\'s storage. The gateway ' +
+  'refuses those calls; for a logged-out view use a separate `browser.newContext()`.\n\n' +
+  'A login page is not yet a reason to ask. In this order: (1) open the site\'s home page, since you may ' +
+  'already be signed in and only the deep link bounced; (2) `browser_credentials_list`, and if the site is ' +
+  'there, `browser_credentials_fill` types the stored username and password into the fields you name; ' +
+  '(3) a stored `googleAccount`: use the "Sign in with Google" button and pick that account at the chooser. ' +
+  'Only then `browser_ask_user` (refused for a login while a stored password was not tried), asking for exactly ' +
+  'what is missing: a 2FA code, an approval on the phone, a password the site rejected. When nothing is stored, ' +
+  'save what you are given with `browser_credentials_save`, so the next agent is not asked the same question. ' +
+  'Never repeat a password back in your reply.\n\n' +
   'A CAPTCHA is worth one honest attempt before you escalate. You can see the page, so read the ' +
   'challenge and act on it: tick the box, pick the tiles it names, type the characters. Two failures ' +
   'is the limit — past that you are training their model against yourself, and it is time to ask.\n\n' +
