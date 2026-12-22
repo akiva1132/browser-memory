@@ -12,6 +12,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
+import { bodyOf } from '../lib/toolResult.ts';
 import type { ToolResult } from '../lib/toolResult.ts';
 import { UPSTREAM } from './context.ts';
 
@@ -25,8 +26,10 @@ export type Link = {
   transport: StreamableHTTPClientTransport;
   inFlight: number;
   retired: boolean;
-  /** A dialog or a file chooser is open: it belongs to this connection, so idling must not end it. */
-  modal: boolean;
+  /** The dialog or file chooser the agent was told is open. It belongs to this connection, so idling must not end it. */
+  modal: string | undefined;
+  /** This session's tab was brought to the front on it once. Behind another, a page draws nothing and a click waits for it forever. */
+  placed: boolean;
 };
 
 let link: Link | undefined;
@@ -37,7 +40,7 @@ async function connect(): Promise<Link> {
   const client = new Client({ name: 'browser-gateway', version: '1.0.0' }, { capabilities: {} });
   const transport = new StreamableHTTPClientTransport(new URL(UPSTREAM));
   await client.connect(transport);
-  const made: Link = { client, transport, inFlight: 0, retired: false, modal: false };
+  const made: Link = { client, transport, inFlight: 0, retired: false, modal: undefined, placed: false };
   client.onclose = () => {
     if (link === made)
       link = undefined;
@@ -54,6 +57,9 @@ async function connect(): Promise<Link> {
   };
   return made;
 }
+
+/** The live connection, if there is one. */
+export const openLink = (): Link | undefined => link;
 
 /** The live connection, opened if there is none. A new one stands on whatever tab upstream picked. */
 export async function getLink(): Promise<Link> {
@@ -94,13 +100,25 @@ export const disconnect = async (): Promise<void> => {
     await retire(link);
 };
 
+/** A context the agent opened (a logged-out view of a site) closes with the connection, pages and all. Unsure is a yes. */
+async function holdsContext(on: Link): Promise<boolean> {
+  try {
+    const answer = await callOn(on, 'browser_run_code_unsafe', {
+      code: `async page => { throw new Error('contexts:' + page.context().browser()?.contexts().length); }`,
+    });
+    return !/contexts:1\b/.test(bodyOf(answer));
+  } catch (error) {
+    return !neverRan(error);
+  }
+}
+
 function restartIdle(on: Link): void {
   clearTimeout(idle);
-  idle = setTimeout(() => {
-    if (link !== on || on.inFlight || on.modal)
-      return;
-    void retire(on);
-  }, IDLE_MS);
+  idle = setTimeout(() => void (async () => {
+    const free = () => link === on && !on.inFlight && !on.modal;
+    if (free() && !await holdsContext(on) && free())
+      await retire(on);
+  })(), IDLE_MS);
   idle.unref();
 }
 

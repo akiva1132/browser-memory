@@ -346,7 +346,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
       recordRun: async (name, ok) => void await procedures.recordRun(name, ok),
     });
     done(result.isError ? 'error' : 'ok', 'procedure');
-    return result;
+    const moved = takeTabNote();
+    return moved ? withNote(result, moved) : result;
   }
 
   // Before the browser sees it: a call that would sign the shared profile out of a site (21/12, task 3533).

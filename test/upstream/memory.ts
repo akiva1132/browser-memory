@@ -17,7 +17,9 @@ import { OwnStack, sleep } from '../ownStack.ts';
 
 const PROBE = `async page => {
   const tab = Object.getOwnPropertySymbols(page).map(symbol => page[symbol]).find(value => value?._requests);
+  const handles = [...page._connection._objects.values()].filter(object => object._type === 'JSHandle').length;
   return tab.context.tabs().map(other => ({
+    handles,
     own: other.isCurrentTab(),
     requests: other._requests.length,
     events: other._recentEventEntries.length,
@@ -33,13 +35,18 @@ try {
     await client.callTool({ name: 'browser_tabs', arguments: { action: 'new' } });
     return client;
   }));
-  await sleep(10_000);
+  // Calls, because each one looks at every tab.
+  for (let second = 0; second < 10; second++) {
+    await sleep(1000);
+    await Promise.all(clients.map(client => client.callTool({ name: 'browser_evaluate', arguments: { function: '() => 1' } })));
+  }
   for (const client of clients) {
     const body = bodyOf(await client.callTool({ name: 'browser_run_code_unsafe', arguments: { code: PROBE } }) as ToolResult);
     const tabs = JSON.parse(/^### Result\n(.*)$/m.exec(body)?.[1] ?? assert.fail(body)) as
-      { own: boolean; requests: number; events: number; body: number }[];
+      { handles: number; own: boolean; requests: number; events: number; body: number }[];
     const busy = tabs.filter(tab => !tab.own && tab.requests);
     assert.equal(busy.length, 3, 'the busy tabs are followed, so the bound is what is measured');
+    assert.ok(tabs[0]!.handles < 400, `what other tabs print is not held: ${tabs[0]!.handles} handles`);
     for (const tab of busy) {
       assert.ok(tab.requests <= 50 && tab.events <= 50, `another tab is kept short: ${JSON.stringify(tab)}`);
       assert.ok(tab.body > 0 && tab.body < 4096, `a 500 byte body costs its own size, not a 64KB pool: ${tab.body}`);

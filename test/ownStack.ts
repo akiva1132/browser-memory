@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,6 +46,21 @@ export class OwnStack {
   private _chrome: ChildProcess | undefined;
   private _server: ChildProcess | undefined;
   private readonly _site: http.Server;
+  /** The server reaches Chrome through here, so that its connection can drop with both ends alive. */
+  private readonly _wires = new Set<net.Socket>();
+  private readonly _wire = net.createServer(server => {
+    const chrome = net.connect(Number(new URL(this.cdp).port), '127.0.0.1');
+    for (const end of [server, chrome]) {
+      this._wires.add(end);
+      end.on('error', () => {});
+      end.on('close', () => {
+        server.destroy();
+        chrome.destroy();
+        this._wires.delete(end);
+      });
+    }
+    server.pipe(chrome).pipe(server);
+  });
 
   private constructor(dir: string, site: http.Server, cdp: number, mcp: number) {
     this.dir = dir;
@@ -72,13 +88,14 @@ export class OwnStack {
         return;
       }
       const polls = url.startsWith('/bank')
-        ? `setInterval(() => fetch('/poll', { method: 'POST', body: 'x'.repeat(500) }), ${pollMs});` : '';
+        ? `setInterval(() => fetch('/poll', { method: 'POST', body: 'x'.repeat(500) }).then(() => console.log('polled', 1, 2)), ${pollMs});` : '';
       response.setHeader('content-type', 'text/html');
       response.end(`<title>${url}</title><button onclick="fetch('/click${url}')">Pay</button><input aria-label="Amount"><script>${polls}</script>`);
     });
     await new Promise<void>(resolve => site.listen(0, '127.0.0.1', resolve));
     const stack = new OwnStack(dir, site, await freePort(), await freePort());
     holder.stack = stack;
+    await new Promise<void>(resolve => stack._wire.listen(0, '127.0.0.1', resolve));
     process.on('exit', () => {
       stack._server?.kill('SIGKILL');
       stack._chrome?.kill('SIGKILL');
@@ -100,7 +117,7 @@ export class OwnStack {
   async startServer(): Promise<void> {
     const log = await fs.open(this.log, 'a');
     this._server = spawn('node', [
-      CLI!, '--host', '127.0.0.1', '--port', new URL(this.mcp).port, '--cdp-endpoint', this.cdp,
+      CLI!, '--host', '127.0.0.1', '--port', new URL(this.mcp).port, '--cdp-endpoint', `http://127.0.0.1:${(this._wire.address() as AddressInfo).port}`,
       '--output-dir', path.join(this.dir, 'output'), '--init-page', path.join(import.meta.dirname, '../upstream/boundMemory.cjs'),
     ], { cwd: this.dir, stdio: ['ignore', log.fd, log.fd] });
     await log.close();
@@ -111,6 +128,12 @@ export class OwnStack {
     const gone = new Promise(resolve => this._server?.once('exit', resolve));
     this._server?.kill('SIGKILL');
     await gone;
+  }
+
+  /** The server's connection to Chrome drops. Neither of them does. */
+  cutChrome(): void {
+    for (const end of this._wires)
+      end.destroy();
   }
 
   get serverPid(): number {
@@ -131,6 +154,8 @@ export class OwnStack {
     const gone = new Promise(resolve => this._chrome?.once('exit', resolve));
     this._chrome?.kill('SIGTERM');
     await gone;
+    this.cutChrome();
+    this._wire.close();
     this._site.closeAllConnections();
     this._site.close();
     await fs.rm(this.dir, { recursive: true, force: true, maxRetries: 5 });

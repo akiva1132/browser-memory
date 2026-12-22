@@ -15,12 +15,12 @@
  */
 import { PagesSeen } from '../capture/pagesSeen.ts';
 import { prune } from '../lib/rotate.ts';
-import { bodyOf, failure } from '../lib/toolResult.ts';
+import { bodyOf, failure, withNote } from '../lib/toolResult.ts';
 import type { ToolResult } from '../lib/toolResult.ts';
 import {
   apiMap, audit, observer, OUTPUT_DIR, OUTPUT_KEEP_DAYS, places, session, tabs,
 } from './context.ts';
-import { callOn, disconnect, getLink, neverRan, retire } from './connection.ts';
+import { callOn, disconnect, getLink, neverRan, openLink, retire } from './connection.ts';
 import type { Link } from './connection.ts';
 import { reportActivity } from './hq.ts';
 
@@ -34,22 +34,18 @@ import { reportActivity } from './hq.ts';
  * retry; on a fill-the-form-then-submit task it silently produces the wrong
  * result. Claiming a tab up front is what makes concurrent agents safe, and it
  * also stops an agent from steering a tab the user is reading.
+ *
+ * And taking it once is not enough. Upstream moves to somebody else's page
+ * whenever this tab closes, whenever its own connection to Chrome drops, and on
+ * every new connection to it, and it says so nowhere. So the browser is asked
+ * which tab it is on before every call, by CDP target id, and a call is made
+ * only when the answer is this one. No answer is not a yes.
  */
-let hasTab = false;
-/** The tab the agent works in: the one it was given, or another it opened or selected since. */
 let current: string | undefined;
 /** Every tab this session opened, as far as it knows. */
 const mine = new Set<string>();
-
-/**
- * The connection that was taken to this session's tab, and the taking of it.
- *
- * Kept per connection because the current tab is upstream's, per connection. A
- * new one (upstream restarted, or this one was let go while idle) adopts some
- * existing page: another agent's, or a bank's. It used to count as claimed
- * already, and the agent's click landed there.
- */
-let standing: { on: Link; done: Promise<void> } | undefined;
+/** How many times the agent's tab went away and it was put in another of its own. */
+let losses = 0;
 
 /** Said to the agent once, with the next reply: it is no longer on the page it left. */
 let tabNote: string | undefined;
@@ -61,10 +57,42 @@ export const takeTabNote = (): string | undefined => {
 
 /** The tab is gone; the next call opens another. */
 async function forgetTab(): Promise<void> {
-  hasTab = false;
   current = undefined;
   mine.clear();
   await tabs.release().catch(() => {});
+}
+
+/*
+ * Calls that move between tabs run alone; the rest may overlap each other. MCP
+ * sends the calls of one turn together, and a click that overlaps the closing
+ * of its tab lands on whichever page upstream moved to.
+ */
+let moving: Promise<unknown> = Promise.resolve();
+const running = new Set<Promise<unknown>>();
+/** A call that has been out this long has reached its page. Waiting for a hung one would keep the agent from closing its tab. */
+const REACHED_MS = 3000;
+
+/** `still`: whether no move was asked for since this call began, so what it learned about the tab holds. */
+async function together<T>(work: (still: () => boolean) => Promise<T>): Promise<T> {
+  for (let seen; seen !== moving;) {
+    seen = moving;
+    await seen;
+  }
+  const turn = moving;
+  const mark = work(() => moving === turn);
+  const settled = mark.catch(() => {});
+  running.add(settled);
+  void settled.then(() => running.delete(settled));
+  return mark;
+}
+
+function alone<T>(work: () => Promise<T>): Promise<T> {
+  const turn = moving.then(async () => {
+    await Promise.race([Promise.all(running), new Promise(resolve => setTimeout(resolve, REACHED_MS))]);
+    return work();
+  });
+  moving = turn.catch(() => {});
+  return turn;
 }
 
 /** Bookkeeping calls: an error answer is a failure here, not a reply for the agent. */
@@ -80,8 +108,11 @@ async function ask(on: Link, name: string, args: Record<string, unknown>): Promi
  * Which tab is which, by CDP target id: Playwright's listing has only an index,
  * a title and a URL, and two agents can be on the same URL. `all` is in the
  * listing's order. A page that does not answer is null rather than a wait.
+ *
+ * Answered by throwing, because an answer that succeeds takes with it the
+ * console messages and downloads upstream was keeping for the agent's next one.
  */
-const WHERE = `async page => {
+const LOOK = (every: boolean): string => `async page => {
   const id = async p => {
     let cdp;
     try {
@@ -89,36 +120,80 @@ const WHERE = `async page => {
       return (await cdp.send('Target.getTargetInfo')).targetInfo.targetId;
     } catch { return null; } finally { cdp?.detach().catch(() => {}); }
   };
-  const soon = p => Promise.race([id(p), page.waitForTimeout(3000).then(() => null, () => null)]);
-  const all = await Promise.all(page.context().pages().map(soon));
-  return { all, at: all[page.context().pages().indexOf(page)] ?? null };
+  const soon = async p => ({ url: p.url(), id: await Promise.race([id(p), page.waitForTimeout(3000).then(() => null, () => null)]) });
+  const at = await soon(page);
+  const all = ${every ? 'await Promise.all(page.context().pages().map(soon))' : '[]'};
+  throw new Error('tabs:' + JSON.stringify({ at: at.id, all }));
 }`;
 
-type Where = { all: (string | null)[]; at: string | null };
+type Seen = { id: string | null; url: string };
+type Look = { at: string | null; all: Seen[]; modal?: undefined } | { modal: string };
 
-async function where(on: Link): Promise<Where> {
-  const body = await ask(on, 'browser_run_code_unsafe', { code: WHERE });
-  const found = /^### Result\n(.*)$/m.exec(body)?.[1];
-  if (!found)
-    throw new Error('the browser did not say which tab this is');
-  return JSON.parse(found) as Where;
+const modalIn = (body: string): string | undefined =>
+  /modal state/i.test(body) ? (body.match(/^- \[.*$/gm) ?? []).join('\n') : undefined;
+
+async function look(on: Link, every: boolean): Promise<Look> {
+  const body = bodyOf(await callOn(on, 'browser_run_code_unsafe', { code: LOOK(every) }));
+  const found = /tabs:(\{.*\})/.exec(body)?.[1];
+  if (found)
+    return JSON.parse(found) as Look;
+  const modal = modalIn(body);
+  if (modal !== undefined)
+    return { modal };
+  throw new Error(`the browser did not say which tab this is: ${body.slice(0, 200)}`);
 }
 
-async function goTo(on: Link, target: string): Promise<boolean> {
-  const seen = await where(on);
-  if (seen.at === target)
+/** The tabs in a listing upstream wrote, by index. */
+const listingIn = (body: string): { current: boolean; url: string }[] =>
+  [...body.matchAll(/^- \d+:( \(current\))? \[.*\]\((.*?)\)(?: \[crashed\])?$/gm)]
+      .map(line => ({ current: Boolean(line[1]), url: line[2]! }));
+
+/**
+ * The current tab when a dialog is open in it: no code runs there, but the
+ * listing still names its address. An answer only when a single tab has it.
+ */
+async function behindDialog(on: Link, among: (id: string) => boolean = () => true): Promise<string | undefined> {
+  const url = listingIn(await ask(on, 'browser_tabs', { action: 'list' })).find(tab => tab.current)?.url;
+  const there = (await tabs.pages())?.filter(page => page.url === url && among(page.id));
+  return there?.length === 1 ? there[0]!.id : undefined;
+}
+
+/** Whether a call made now on this connection lands in the agent's tab. */
+async function onMyTab(on: Link): Promise<boolean> {
+  if (!current || !on.placed)
+    return false;
+  const seen = await look(on, false);
+  if (seen.modal === undefined)
+    return seen.at === current;
+  return seen.modal === on.modal || await behindDialog(on) === current;
+}
+
+/** Makes a tab current, or says it is gone. Throws when neither is certain. */
+async function goTo(on: Link, target: string, raise = false): Promise<boolean> {
+  const seen = await look(on, true);
+  if (seen.modal !== undefined)
+    throw new Error('a dialog is open in the browser');
+  if (seen.at === target && on.placed && !raise)
     return true;
-  const index = seen.all.indexOf(target);
+  const index = seen.all.findIndex(tab => tab.id === target);
   if (index < 0) {
     // Not answering is not the same as gone, and opening another tab would abandon a half-filled form.
-    if ((await tabs.targets().catch(() => undefined))?.includes(target))
-      throw new Error('this session\'s tab is open but does not answer');
+    const open = await tabs.targets();
+    if (!open || open.includes(target))
+      throw new Error('this session\'s tab does not answer');
     return false;
   }
-  await ask(on, 'browser_tabs', { action: 'select', index });
+  const listing = listingIn(await ask(on, 'browser_tabs', { action: 'select', index }));
   // Indices shift when any tab closes, so the select is believed only once the tab says who it is.
-  if ((await where(on)).at !== target)
+  const after = await look(on, false);
+  const there = after.modal === undefined
+    ? after.at === target
+    : listing[index]?.current && listing[index].url === seen.all[index]!.url;
+  if (!there)
     throw new Error('the tabs moved while returning to this session\'s tab');
+  if (after.modal !== undefined)
+    on.modal = after.modal;
+  on.placed = true;
   return true;
 }
 
@@ -127,25 +202,24 @@ async function workIn(target: string): Promise<void> {
   current = target;
   if (target === tabs.owned || !mine.has(target))
     return;
-  const open = await tabs.targets().catch(() => undefined);
+  const open = await tabs.targets();
   if (open && !(tabs.owned && open.includes(tabs.owned)))
     await tabs.adopt(target);
 }
 
-/** Back to this session's tab on a new connection, or false when it is gone. */
+/** Back to this session's tab, or to another of its own, or false when there is none left. */
 async function returnToTab(on: Link): Promise<boolean> {
   const wanted = [...new Set([current, tabs.owned, ...mine])].filter(target => target !== undefined);
   if (!wanted.length)
     return false;
   let scratch: string | null = null;
   try {
-    await where(on).catch(async error => {
-      if (!/modal state/i.test((error as Error).message))
-        throw error;
-      // The page this connection was dropped on has a dialog open, and nothing runs there. Asked from a blank tab instead.
+    if ((await look(on, false)).modal !== undefined) {
+      // The page upstream is on has a dialog open, and nothing runs there. Asked from a blank tab instead.
       await ask(on, 'browser_tabs', { action: 'new' });
-      scratch = (await where(on)).at;
-    });
+      const blank = await look(on, false);
+      scratch = blank.modal === undefined ? blank.at : null;
+    }
     for (const target of wanted) {
       if (await goTo(on, target)) {
         await workIn(target);
@@ -160,48 +234,29 @@ async function returnToTab(on: Link): Promise<boolean> {
 }
 
 /**
- * Returns the target snapshot to claim against once the caller's own call has
- * returned, and only to the caller that caused the tab to be opened.
- *
- * Held in a local rather than a module variable because MCP may have several
- * calls in flight: a shared slot is consumed by whichever call returns first,
- * which is usually not the one that opened the tab. That call then diffs
- * against targets taken before a tab that does not exist yet, claims nothing,
- * and the tab is leaked.
- *
- * Throws when it cannot stand on a tab of its own, and then the agent's call is
- * not made: carrying on means acting on whatever page is current.
+ * Puts this connection on a tab of this session's: the one it was in, another of
+ * its own, or a new one (true). Throws when it cannot, and then the agent's call
+ * is not made: carrying on means acting on whatever page is current.
  */
-async function ensureOwnTab(opensItsOwn: boolean): Promise<{ on: Link; claimAfter?: string[] | undefined }> {
-  const on = await getLink();
-  if (standing?.on === on) {
-    await standing.done;
-    return { on };
+async function stand(on: Link): Promise<boolean> {
+  if (await onMyTab(on))
+    return false;
+  const was = current;
+  if (await returnToTab(on)) {
+    if (current !== was)
+      losses += 1;
+    return false;
   }
-  let claimAfter: string[] | undefined;
-  const taking = { on, done: (async () => {
-    if (hasTab) {
-      if (await returnToTab(on))
-        return;
-      await forgetTab();
-      tabNote = 'The tab this session was working in is gone, so this ran in a new blank tab. Navigate again.';
-      audit.record({ tool: '_tabs', outcome: 'ok', note: 'the session\'s tab is gone; opening a new one' });
-    }
-    claimAfter = await openTab(on, opensItsOwn);
-    hasTab = true;
-  })() };
-  standing = taking;
-  // Cleared on failure, so the next call tries again instead of awaiting a rejection forever.
-  await taking.done.catch(error => {
-    if (standing === taking)
-      standing = undefined;
-    void retire(on);
-    throw error;
-  });
-  return { on, claimAfter };
+  if (was) {
+    await forgetTab();
+    tabNote = 'The tab this session was working in is gone, so this ran in a new blank tab. Navigate again.';
+    audit.record({ tool: '_tabs', outcome: 'ok', note: 'the session\'s tab is gone; opening a new one' });
+  }
+  await openTab(on);
+  return true;
 }
 
-async function openTab(on: Link, opensItsOwn: boolean): Promise<string[] | undefined> {
+async function openTab(on: Link): Promise<void> {
   // Sweeping first means a session killed last time gets its tab closed now,
   // before this one adds another.
   const swept = await tabs.sweep().catch(() => 0);
@@ -214,21 +269,19 @@ async function openTab(on: Link, opensItsOwn: boolean): Promise<string[] | undef
   const pruned = await prune(OUTPUT_DIR, OUTPUT_KEEP_DAYS).catch(() => 0);
   if (pruned)
     audit.record({ tool: '_output', outcome: 'ok', note: `removed ${pruned} file(s) older than ${OUTPUT_KEEP_DAYS}d` });
-  // undefined, not [], when the browser could not be asked: a diff against a
-  // list that was never read makes every tab on the machine look like ours.
-  const before = await tabs.targets().catch(() => undefined);
-  // If the agent's own first move is to open a tab, that tab is ours — but it
-  // does not exist yet, so the claim happens on the other side of the call.
-  if (opensItsOwn)
-    return before;
   if (!await openOwnWindow(on)) {
     await ask(on, 'browser_tabs', { action: 'new' });
-    await noteClaim(await tabs.claim(before).catch(() => 'unenumerable' as const));
+    const seen = await look(on, false);
+    if (seen.modal !== undefined || !seen.at) {
+      // The sweep only closes tabs with an ownership record, so this one stays open for good. Recorded, so it can be seen.
+      audit.record({ tool: '_tabs', outcome: 'error', note: 'opened a tab but could not identify it — it will never be swept' });
+      throw new Error('a new tab was opened but could not be identified');
+    }
+    await tabs.adopt(seen.at);
   }
-  current = tabs.owned ?? (await where(on).catch(() => undefined))?.at ?? undefined;
-  if (current)
-    mine.add(current);
-  return undefined;
+  current = tabs.owned!;
+  mine.add(current);
+  on.placed = true;
 }
 
 /**
@@ -266,25 +319,6 @@ async function openOwnWindow(on: Link): Promise<boolean> {
   return false;
 }
 
-/**
- * A tab this session opened and could not put its name to is open for good: the
- * sweep only closes tabs with an ownership record, so unlike a session that is
- * killed — which leaves one — there is no route back to it. Recorded rather
- * than shrugged off, so a browser filling up with orphans is something anyone
- * can see in the log instead of something they notice weeks later.
- */
-async function noteClaim(outcome: 'claimed' | 'unenumerable' | 'ambiguous'): Promise<void> {
-  if (outcome === 'claimed')
-    return;
-  audit.record({
-    tool: '_tabs',
-    outcome: 'error',
-    note: outcome === 'unenumerable'
-      ? 'opened a tab but could not list targets to identify it — it will never be swept'
-      : 'opened a tab at the same moment as another session — neither could be told apart, so it is unowned',
-  });
-}
-
 /** Safe to ask twice: these only read the page. */
 const READS = new Set([
   'browser_snapshot', 'browser_take_screenshot', 'browser_find', 'browser_wait_for',
@@ -293,8 +327,9 @@ const READS = new Set([
 const onlyReads = (name: string, args: Record<string, unknown>): boolean =>
   READS.has(name) || (name === 'browser_tabs' && args['action'] === 'list');
 
-/** Upstream lost Chrome under the same session. Its next call starts over on some other tab. */
-const LOST_BROWSER = /has been closed|has disconnected|not connected|initializeServer/i;
+const MOVED = (name: string): ToolResult => failure(
+    `The tab you were working in was closed, so \`${name}\` was not run. You are now in another tab you opened. ` +
+    'Take a snapshot to see it before going on.');
 
 /**
  * One call, on this session's tab, with one more try when that cannot do harm:
@@ -302,81 +337,160 @@ const LOST_BROWSER = /has been closed|has disconnected|not connected|initializeS
  * answer was lost is reported, not repeated: it may have gone through.
  */
 async function onOwnTab(name: string, args: Record<string, unknown>): Promise<ToolResult> {
-  for (let attempt = 0; ; attempt++) {
-    const last = attempt > 0;
-    const { on, claimAfter } = await ensureOwnTab(name === 'browser_tabs' && args['action'] === 'new')
-        .catch(error => {
-          // The agent's own call has not gone out yet, so starting over is free.
-          if (!last && neverRan(error))
-            return { on: undefined, claimAfter: undefined };
-          throw error;
-        });
-    if (!on)
-      continue;
-    let result: ToolResult;
+  const moves = name === 'browser_close' || (name === 'browser_tabs' && args['action'] !== 'list');
+  // Listing, opening and naming a tab by index mean the same from any tab. Everything else was meant for the one that closed.
+  const anywhere = name === 'browser_tabs' && (args['action'] !== 'close' || args['index'] !== undefined);
+  const known = losses;
+  const elsewhere = () => !anywhere && losses !== known;
+  let failed = false;
+  for (let round = 0; round < 5; round++) {
+    let on: Link | undefined;
+    let sent = false;
     try {
-      result = await callOn(on, name, args);
+      const link = on = await getLink();
+      const result = moves
+        ? await alone(async () => {
+          const fresh = await stand(link);
+          if (elsewhere())
+            return MOVED(name);
+          sent = true;
+          return changeTabs(link, name, args, fresh);
+        })
+        : await together(async still => {
+          if (!await onMyTab(link) || !still())
+            return undefined;
+          if (elsewhere())
+            return MOVED(name);
+          sent = true;
+          const reply = await callOn(link, name, args);
+          link.modal = modalIn(/^### Modal state[^]*/m.exec(bodyOf(reply))?.[0] ?? '');
+          await noteListing(link, name, reply);
+          return reply;
+        });
+      if (result)
+        return result;
+      await alone(() => stand(link));
     } catch (error) {
-      void retire(on);
-      if (!last && (neverRan(error) || onlyReads(name, args)))
+      if (on)
+        void retire(on);
+      if (!failed && (!sent || neverRan(error) || onlyReads(name, args))) {
+        failed = true;
         continue;
-      if (neverRan(error))
+      }
+      if (!sent || neverRan(error))
         throw error;
       return failure(
           `The connection to the browser was lost during \`${name}\` (${(error as Error).message}). ` +
           `It may have happened: it was not repeated. Take a snapshot and check before doing it again.`);
     }
-    on.modal = /^### Modal state/m.test(bodyOf(result));
-    if (claimAfter) {
-      await noteClaim(await tabs.claim(claimAfter).catch(() => 'unenumerable' as const));
-      if (tabs.owned)
-        mine.add(tabs.owned);
+  }
+  throw new Error('the browser keeps leaving this session\'s tab, so nothing was done');
+}
+
+/**
+ * The tabs the agent last saw listed. It names a tab by its place there, and the
+ * places are upstream's per connection: on another connection, or once any
+ * agent's tab closed, the same index is a different page.
+ */
+let listed: Seen[] = [];
+
+async function noteListing(on: Link, name: string, result: ToolResult): Promise<void> {
+  const body = bodyOf(result);
+  const listing = listingIn(name === 'browser_tabs' ? body : /^### Open tabs\n[^]*?(?=\n### |$(?![^]))/m.exec(body)?.[0] ?? '');
+  if (!listing.length)
+    return;
+  // Asked for only with the listing itself: every snapshot carries one, and there an address usually tells.
+  const seen = name === 'browser_tabs' ? await look(on, true) : undefined;
+  const ids = seen?.modal === undefined && seen?.all.length === listing.length ? seen.all : [];
+  listed = listing.map(({ url }, index) => ({ url, id: ids[index]?.url === url ? ids[index].id : null }));
+}
+
+async function listedAt(index: unknown): Promise<string | undefined> {
+  const tab = listed[Number(index)];
+  if (!tab || tab.id)
+    return tab?.id ?? undefined;
+  const there = (await tabs.pages())?.filter(page => page.url === tab.url);
+  return there?.length === 1 ? there[0]!.id : undefined;
+}
+
+/** Opens, selects or closes a tab, and leaves the session knowing which one it is in. */
+async function changeTabs(on: Link, name: string, args: Record<string, unknown>, fresh: boolean): Promise<ToolResult> {
+  const { action, index, url } = args;
+  if (name === 'browser_close') {
+    const result = await callOn(on, name, args);
+    // Upstream closes no page here: it drops its browser, and the session's next call starts on some other tab.
+    for (const target of new Set([current, tabs.owned])) {
+      if (target && mine.has(target))
+        await tabs.discard(target);
     }
-    await noteTabChange(on, name, args, result);
+    await forgetTab();
+    on.modal = undefined;
     return result;
   }
-}
+  const list = async (): Promise<ToolResult> => {
+    let result = await callOn(on, 'browser_tabs', { action: 'list' });
+    // Upstream cannot list its tabs while it is still finding out that one of them closed.
+    for (let attempt = 0; result.isError && attempt < 5; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      result = await callOn(on, 'browser_tabs', { action: 'list' });
+    }
+    await noteListing(on, name, result);
+    return result;
+  };
+  if (action === 'new' && fresh) {
+    // The session had no tab, so it was just given one: that is the new tab.
+    tabNote = undefined;
+    return url === undefined ? list() : callOn(on, 'browser_navigate', { url });
+  }
+  if (action === 'new') {
+    const before = await tabs.targets();
+    if (!before)
+      return failure('The browser did not list its tabs, so no tab was opened. Try again.');
+    const result = await callOn(on, name, args);
+    // On an error too: a tab whose navigation failed is open all the same, and it is where the agent now stands.
+    const seen = await look(on, false);
+    const at = seen.modal === undefined ? seen.at : await behindDialog(on, id => !before.includes(id));
+    if (!at || (at !== current && before.includes(at)))
+      throw new Error('the new tab could not be identified');
+    if (seen.modal !== undefined)
+      on.modal = seen.modal;
+    if (at !== current) {
+      mine.add(at);
+      await workIn(at);
+    }
+    await noteListing(on, name, result);
+    return result;
+  }
+  if (action !== 'close' && (action !== 'select' || index === undefined))
+    return callOn(on, name, args);
 
-/** Follows the agent between its tabs, so a new connection returns to the one it was in. */
-async function noteTabChange(on: Link, name: string, args: Record<string, unknown>, result: ToolResult): Promise<void> {
-  if (result.isError) {
-    if (LOST_BROWSER.test(bodyOf(result)) && standing?.on === on)
-      standing = undefined;
-    return;
+  const target = index === undefined ? current! : await listedAt(index);
+  const unknown = failure(`Tab ${String(index)} is not one you can be sure of: the tabs changed since you last saw them. ` +
+      `Nothing was done. Call \`browser_tabs\` with action "list", and use the index from there.`);
+  if (!target)
+    return unknown;
+  if (action === 'select') {
+    if (!await goTo(on, target, true))
+      return unknown;
+    await workIn(target);
+    return list();
   }
-  if (name === 'browser_close') {
-    // Upstream closes no page here: it drops its browser, and the session's next call starts on some other tab.
-    const closing = new Set([current, tabs.owned].filter(target => target !== undefined && mine.has(target)));
-    for (const target of closing)
-      await tabs.discard(target!);
-    standing = undefined;
-    await forgetTab();
-    return;
+  // By its id and not through upstream, whose index may shift under the call.
+  await tabs.discard(target);
+  for (let attempt = 0; (await tabs.targets())?.includes(target) !== false; attempt++) {
+    if (attempt === 20)
+      throw new Error('the tab did not close');
+    await new Promise(resolve => setTimeout(resolve, 100));
   }
-  if (name !== 'browser_tabs' || args['action'] === 'list')
-    return;
-  const at = (await where(on).catch(() => undefined))?.at ?? undefined;
-  if (args['action'] === 'new' && at)
-    mine.add(at);
+  mine.delete(target);
+  if (target !== current)
+    return list();
+  on.modal = undefined;
   // Closing a tab leaves upstream on its neighbour, which may be another agent's.
-  if (args['action'] === 'close' && !(at && mine.has(at))) {
-    if (standing?.on === on)
-      standing = undefined;
-    current = undefined;
-    return;
-  }
-  if (at)
-    await workIn(at);
-  else
-    current = undefined;
-}
-
-/** Closed by the user, by the page itself, or with Chrome: upstream has moved on to a tab that is not this session's. */
-async function tabIsGone(): Promise<boolean> {
-  if (!hasTab || !current)
-    return false;
-  const open = await tabs.targets().catch(() => undefined);
-  return open !== undefined && !open.includes(current);
+  if (await returnToTab(on))
+    return list();
+  await forgetTab();
+  return withNote(await list(), 'That was your last tab. Your next call opens a new blank one.');
 }
 
 /** A browser call made on this session's own tab, claiming one first if needed. */
@@ -391,12 +505,9 @@ export async function callUpstream(name: string, args: Record<string, unknown>):
     // hq closed this session's tab (left idle for hours). Playwright has moved its current tab to whatever is
     // left — somebody else's page — so the session opens a new one of its own before it touches anything.
     if (lost) {
-      standing = undefined;
-      await forgetTab();
+      await alone(forgetTab);
       tabNote = 'This session\'s tab sat idle and was closed, so this ran in a new blank tab. Navigate again.';
       audit.record({ tool: '_tabs', outcome: 'ok', note: 'hq closed this session\'s idle tab; opening a new one' });
-    } else if (await tabIsGone()) {
-      standing = undefined;
     }
     return await onOwnTab(name, args);
   } finally {
@@ -421,13 +532,14 @@ const pages = new PagesSeen();
 export const currentDomain = (): string => pages.domain;
 
 async function mineApi(domain: string): Promise<void> {
-  // Only on a connection that stands on this session's tab: a new one would read somebody else's traffic.
-  const on = standing?.on;
-  if (!on || on.retired)
+  // Never opens a connection for this, and never reads the traffic of a tab that is not this session's.
+  const on = openLink();
+  if (!on)
     return;
-  await standing?.done;
-  const result = await callOn(on, 'browser_network_requests', { static: false });
-  await apiMap.learn(domain, bodyOf(result), pages.paths);
+  const body = await together(async still =>
+    await onMyTab(on) && still() ? bodyOf(await callOn(on, 'browser_network_requests', { static: false })) : undefined);
+  if (body !== undefined)
+    await apiMap.learn(domain, body, pages.paths);
 }
 
 /**
@@ -506,21 +618,10 @@ async function releaseNow(): Promise<void> {
       new Promise(resolve => setTimeout(resolve, 1500)),
     ]);
   }
-  /*
-   * By its target id, never "close the current tab": after the upstream restarted
-   * or let an idle connection go, the current tab of a new connection is somebody
-   * else's page. Only where Chrome cannot be asked directly is the tool used, and
-   * then only on a connection already standing on this session's tab.
-   */
-  const target = tabs.owned;
-  if (target) {
-    await tabs.discard(target);
+  // By its target id and in no other way: "close the current tab" may be somebody else's page.
+  if (tabs.owned) {
+    await tabs.discard(tabs.owned);
     await tabs.release().catch(() => {});
-  } else if (hasTab && standing && !standing.on.retired) {
-    await Promise.race([
-      callOn(standing.on, 'browser_tabs', { action: 'close' }).catch(() => {}),
-      new Promise(resolve => setTimeout(resolve, 2500)),
-    ]);
   }
   await disconnect();
   // Every other tab this session opened (run_code's newPage, a popup, a second browser_tabs new) is hq's to

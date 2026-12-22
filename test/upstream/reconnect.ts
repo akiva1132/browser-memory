@@ -44,7 +44,8 @@ try {
 
   await stack.stopServer();
   await stack.startServer();
-  assert.ok(!(await click()).isError);
+  const restarted = await click();
+  assert.ok(!restarted.isError, textOf(restarted));
   await sleep(300);
   assert.deepEqual(stack.clicks, ['/click/mine'], 'one click, in our tab');
   assert.equal(await here(), '/mine:120');
