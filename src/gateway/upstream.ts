@@ -15,12 +15,12 @@
  */
 import { PagesSeen } from '../capture/pagesSeen.ts';
 import { prune } from '../lib/rotate.ts';
-import { bodyOf, failure, withNote } from '../lib/toolResult.ts';
+import { bodyOf, failure, unanswered, withNote } from '../lib/toolResult.ts';
 import type { ToolResult } from '../lib/toolResult.ts';
 import {
   apiMap, audit, observer, OUTPUT_DIR, OUTPUT_KEEP_DAYS, places, session, tabs,
 } from './context.ts';
-import { callOn, disconnect, getLink, neverRan, openLink, retire } from './connection.ts';
+import { callOn, disconnect, getLink, holds, neverRan, openLink, retire, throwing } from './connection.ts';
 import type { Link } from './connection.ts';
 import { reportActivity } from './hq.ts';
 
@@ -95,12 +95,15 @@ function alone<T>(work: () => Promise<T>): Promise<T> {
   return turn;
 }
 
+/** The server answered, and where this session stands is still not certain. Not a lost connection. */
+class Unsure extends Error {}
+
 /** Bookkeeping calls: an error answer is a failure here, not a reply for the agent. */
 async function ask(on: Link, name: string, args: Record<string, unknown>): Promise<string> {
   const result = await callOn(on, name, args);
   const body = bodyOf(result);
   if (result.isError)
-    throw new Error(body.replace(/^### Error\s*/, '').slice(0, 300));
+    throw new Unsure(body.replace(/^### Error\s*/, '').slice(0, 300));
   return body;
 }
 
@@ -112,8 +115,7 @@ async function ask(on: Link, name: string, args: Record<string, unknown>): Promi
  * Answered by throwing, because an answer that succeeds takes with it the
  * console messages and downloads upstream was keeping for the agent's next one.
  */
-const LOOK = (every: boolean): string => `async page => {
-  const id = async p => {
+const LOOK = (every: boolean): string => throwing(`const id = async p => {
     let cdp;
     try {
       cdp = await p.context().newCDPSession(p);
@@ -123,8 +125,7 @@ const LOOK = (every: boolean): string => `async page => {
   const soon = async p => ({ url: p.url(), id: await Promise.race([id(p), page.waitForTimeout(3000).then(() => null, () => null)]) });
   const at = await soon(page);
   const all = ${every ? 'await Promise.all(page.context().pages().map(soon))' : '[]'};
-  throw new Error('tabs:' + JSON.stringify({ at: at.id, all }));
-}`;
+  throw new Error('tabs:' + JSON.stringify({ at: at.id, all }));`);
 
 type Seen = { id: string | null; url: string };
 type Look = { at: string | null; all: Seen[]; modal?: undefined } | { modal: string };
@@ -140,7 +141,7 @@ async function look(on: Link, every: boolean): Promise<Look> {
   const modal = modalIn(body);
   if (modal !== undefined)
     return { modal };
-  throw new Error(`the browser did not say which tab this is: ${body.slice(0, 200)}`);
+  throw new Unsure(`the browser did not say which tab this is: ${body.slice(0, 200)}`);
 }
 
 /** The tabs in a listing upstream wrote, by index. */
@@ -172,7 +173,7 @@ async function onMyTab(on: Link): Promise<boolean> {
 async function goTo(on: Link, target: string, raise = false): Promise<boolean> {
   const seen = await look(on, true);
   if (seen.modal !== undefined)
-    throw new Error('a dialog is open in the browser');
+    throw new Unsure('a dialog is open in the browser');
   if (seen.at === target && on.placed && !raise)
     return true;
   const index = seen.all.findIndex(tab => tab.id === target);
@@ -180,7 +181,7 @@ async function goTo(on: Link, target: string, raise = false): Promise<boolean> {
     // Not answering is not the same as gone, and opening another tab would abandon a half-filled form.
     const open = await tabs.targets();
     if (!open || open.includes(target))
-      throw new Error('this session\'s tab does not answer');
+      throw new Unsure('this session\'s tab does not answer');
     return false;
   }
   const listing = listingIn(await ask(on, 'browser_tabs', { action: 'select', index }));
@@ -190,11 +191,26 @@ async function goTo(on: Link, target: string, raise = false): Promise<boolean> {
     ? after.at === target
     : listing[index]?.current && listing[index].url === seen.all[index]!.url;
   if (!there)
-    throw new Error('the tabs moved while returning to this session\'s tab');
-  if (after.modal !== undefined)
-    on.modal = after.modal;
+    throw new Unsure('the tabs moved while returning to this session\'s tab');
+  on.modal = after.modal;
   on.placed = true;
   return true;
+}
+
+/** Nothing runs in a page with a dialog open, not even a look at the other tabs. That is done from a blank one, closed after. */
+async function pastDialog<T>(on: Link, work: () => Promise<T>): Promise<T> {
+  let blank: string | null = null;
+  try {
+    if ((await look(on, false)).modal !== undefined) {
+      await ask(on, 'browser_tabs', { action: 'new' });
+      const seen = await look(on, false);
+      blank = seen.modal === undefined ? seen.at : null;
+    }
+    return await work();
+  } finally {
+    if (blank)
+      await tabs.discard(blank);
+  }
 }
 
 /** The tab the agent is in now. When its first one is closed, this one is recorded instead, so it is still handed back. */
@@ -212,14 +228,7 @@ async function returnToTab(on: Link): Promise<boolean> {
   const wanted = [...new Set([current, tabs.owned, ...mine])].filter(target => target !== undefined);
   if (!wanted.length)
     return false;
-  let scratch: string | null = null;
-  try {
-    if ((await look(on, false)).modal !== undefined) {
-      // The page upstream is on has a dialog open, and nothing runs there. Asked from a blank tab instead.
-      await ask(on, 'browser_tabs', { action: 'new' });
-      const blank = await look(on, false);
-      scratch = blank.modal === undefined ? blank.at : null;
-    }
+  return pastDialog(on, async () => {
     for (const target of wanted) {
       if (await goTo(on, target)) {
         await workIn(target);
@@ -227,10 +236,7 @@ async function returnToTab(on: Link): Promise<boolean> {
       }
     }
     return false;
-  } finally {
-    if (scratch)
-      await tabs.discard(scratch);
-  }
+  });
 }
 
 /**
@@ -275,7 +281,7 @@ async function openTab(on: Link): Promise<void> {
     if (seen.modal !== undefined || !seen.at) {
       // The sweep only closes tabs with an ownership record, so this one stays open for good. Recorded, so it can be seen.
       audit.record({ tool: '_tabs', outcome: 'error', note: 'opened a tab but could not identify it — it will never be swept' });
-      throw new Error('a new tab was opened but could not be identified');
+      throw new Unsure('a new tab was opened but could not be identified');
     }
     await tabs.adopt(seen.at);
   }
@@ -327,7 +333,7 @@ const READS = new Set([
 const onlyReads = (name: string, args: Record<string, unknown>): boolean =>
   READS.has(name) || (name === 'browser_tabs' && args['action'] === 'list');
 
-const MOVED = (name: string): ToolResult => failure(
+const MOVED = (name: string): ToolResult => unanswered(
     `The tab you were working in was closed, so \`${name}\` was not run. You are now in another tab you opened. ` +
     'Take a snapshot to see it before going on.');
 
@@ -371,20 +377,25 @@ async function onOwnTab(name: string, args: Record<string, unknown>): Promise<To
         return result;
       await alone(() => stand(link));
     } catch (error) {
-      if (on)
+      const unsure = error instanceof Unsure;
+      // A dialog or a logged-out page is lost with its connection, and a dialog nobody can answer keeps every new one out.
+      if (on && !(unsure && await holds(on)))
         void retire(on);
       if (!failed && (!sent || neverRan(error) || onlyReads(name, args))) {
         failed = true;
         continue;
       }
+      const why = (error as Error).message;
+      if (!sent && unsure)
+        return unanswered(`\`${name}\` was not run: ${why}. Call \`browser_tabs\` with action "list" to see where you are.`);
       if (!sent || neverRan(error))
         throw error;
-      return failure(
-          `The connection to the browser was lost during \`${name}\` (${(error as Error).message}). ` +
+      return unanswered(
+          `${unsure ? `\`${name}\` could not be confirmed` : `The connection to the browser was lost during \`${name}\``} (${why}). ` +
           `It may have happened: it was not repeated. Take a snapshot and check before doing it again.`);
     }
   }
-  throw new Error('the browser keeps leaving this session\'s tab, so nothing was done');
+  return unanswered(`\`${name}\` was not run: the browser keeps leaving this session's tab.`);
 }
 
 /**
@@ -451,7 +462,7 @@ async function changeTabs(on: Link, name: string, args: Record<string, unknown>,
     const seen = await look(on, false);
     const at = seen.modal === undefined ? seen.at : await behindDialog(on, id => !before.includes(id));
     if (!at || (at !== current && before.includes(at)))
-      throw new Error('the new tab could not be identified');
+      throw new Unsure('the new tab could not be identified');
     if (seen.modal !== undefined)
       on.modal = seen.modal;
     if (at !== current) {
@@ -470,7 +481,7 @@ async function changeTabs(on: Link, name: string, args: Record<string, unknown>,
   if (!target)
     return unknown;
   if (action === 'select') {
-    if (!await goTo(on, target, true))
+    if (!await pastDialog(on, () => goTo(on, target, true)))
       return unknown;
     await workIn(target);
     return list();
@@ -479,7 +490,7 @@ async function changeTabs(on: Link, name: string, args: Record<string, unknown>,
   await tabs.discard(target);
   for (let attempt = 0; (await tabs.targets())?.includes(target) !== false; attempt++) {
     if (attempt === 20)
-      throw new Error('the tab did not close');
+      throw new Unsure('the tab did not close');
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   mine.delete(target);

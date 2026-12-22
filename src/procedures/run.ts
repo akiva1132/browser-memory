@@ -43,8 +43,8 @@ export async function runProcedure(
   const body = bodyOf(result);
   const wrongOrigin = PROCEDURE_WRONG_ORIGIN.test(body);
   const ok = PROCEDURE_OK.test(body) && !result.isError;
-  const failed = !wrongOrigin && (PROCEDURE_ERROR.test(body) || Boolean(result.isError));
-  // A wrong-origin call says nothing about the procedure, so it is not recorded.
+  const failed = !wrongOrigin && !result._meta?.unanswered && (PROCEDURE_ERROR.test(body) || Boolean(result.isError));
+  // A wrong-origin call says nothing about the procedure, nor one that never got its answer, so it is not recorded.
   if (ok || failed)
     await deps.recordRun(procedure.name, ok).catch(() => {});
 

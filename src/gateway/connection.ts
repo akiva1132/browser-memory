@@ -100,15 +100,33 @@ export const disconnect = async (): Promise<void> => {
     await retire(link);
 };
 
-/** A context the agent opened (a logged-out view of a site) closes with the connection, pages and all. Unsure is a yes. */
-async function holdsContext(on: Link): Promise<boolean> {
+/**
+ * Code to run in the browser server that answers by throwing. On a throw
+ * upstream forgets a listener of its own, and with it the whole call, so that is
+ * removed here. It was added last, just before this code began.
+ */
+export const throwing = (code: string): string => `async page => {
+  const tab = Object.getOwnPropertySymbols(page).map(symbol => page[symbol]).find(value => value?.modalStates);
+  const left = tab?.listeners('modalState').at(-1);
+  if (left) tab.off('modalState', left);
+  ${code}
+}`;
+
+/**
+ * Whether something open would be lost with this connection: a context the agent
+ * made (a logged-out view of a site), or a dialog in any tab. Undefined when it
+ * did not say.
+ */
+export async function holds(on: Link): Promise<boolean | undefined> {
   try {
-    const answer = await callOn(on, 'browser_run_code_unsafe', {
-      code: `async page => { throw new Error('contexts:' + page.context().browser()?.contexts().length); }`,
-    });
-    return !/contexts:1\b/.test(bodyOf(answer));
+    const answer = bodyOf(await callOn(on, 'browser_run_code_unsafe', {
+      code: throwing(`const dialogs = tab?.context.tabs().filter(other => other.modalStates().length).length ?? 0;
+  throw new Error('open:' + (page.context().browser()?.contexts().length - 1 + dialogs));`),
+    }));
+    const open = /open:(\d+)/.exec(answer)?.[1];
+    return open === undefined ? /modal state/i.test(answer) || undefined : open !== '0';
   } catch (error) {
-    return !neverRan(error);
+    return neverRan(error) ? false : undefined;
   }
 }
 
@@ -116,7 +134,7 @@ function restartIdle(on: Link): void {
   clearTimeout(idle);
   idle = setTimeout(() => void (async () => {
     const free = () => link === on && !on.inFlight && !on.modal;
-    if (free() && !await holdsContext(on) && free())
+    if (free() && await holds(on) === false && free())
       await retire(on);
   })(), IDLE_MS);
   idle.unref();

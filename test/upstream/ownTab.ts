@@ -75,11 +75,16 @@ async function scenario(name: string, run: () => Promise<void>): Promise<void> {
 
 await scenario('the server\'s connection to Chrome drops, Chrome does not: the click is in our tab', async () => {
   const a = await agent();
+  await stack.open('/bank-before');
   await a.visit('/drop');
-  await sleep(3500);
-  stack.cutChrome();
-  await sleep(1000);
-  assert.equal(ranOn(await a.click()), '/drop');
+  // More than once: where upstream lands after it reconnects depends on the order it finds the tabs in.
+  for (let cut = 0; cut < 6; cut++) {
+    await stack.open(`/bank-after-${cut}`);
+    await sleep(3500);
+    stack.cutChrome();
+    await sleep(1000);
+    assert.equal(ranOn(await a.click()), '/drop');
+  }
   await a.close();
 });
 
@@ -220,6 +225,57 @@ await scenario('a dialog is answered in our tab, also when it opened after the r
   assert.ok(!(await a.call('browser_handle_dialog', { accept: true })).isError);
   assert.equal((await stack.pages()).find(page => page.url.endsWith('/dialog'))?.title, 'said true');
   assert.equal(ranOn(await a.click()), '/dialog');
+  await a.close();
+});
+
+await scenario('with a dialog open it can go to another of its tabs, come back and answer', async () => {
+  const a = await agent();
+  await a.visit('/asks');
+  await a.call('browser_tabs', { action: 'new', url: `${stack.site}/other` });
+  const listing = await a.call('browser_tabs', { action: 'select', index: indexOf(await a.call('browser_tabs', { action: 'list' }), '/asks') });
+  const asked = await a.call('browser_evaluate', { function: '() => { document.title = "said " + confirm("sure?"); }' });
+  assert.match(textOf(asked), /modal state/i);
+  const over = await a.call('browser_tabs', { action: 'select', index: indexOf(listing, '/other') });
+  assert.ok(!over.isError, textOf(over));
+  assert.equal(ranOn(await a.click()), '/other');
+  const back = await a.call('browser_tabs', { action: 'select', index: indexOf(over, '/asks') });
+  assert.ok(!back.isError, textOf(back));
+  assert.ok(!(await a.call('browser_handle_dialog', { accept: true })).isError);
+  assert.equal((await stack.pages()).find(page => page.url.endsWith('/asks'))?.title, 'said true');
+  assert.equal(ranOn(await a.click()), '/asks');
+  await a.close();
+});
+
+await scenario('checking the tab before every call leaves nothing behind in the server', async () => {
+  const a = await agent();
+  await a.visit('/many');
+  for (let call = 0; call < 20; call++)
+    await a.call('browser_snapshot');
+  const left = await a.call('browser_run_code_unsafe', { code: `async page => {
+    const tab = Object.getOwnPropertySymbols(page).map(symbol => page[symbol]).find(value => value?.modalStates);
+    return 'listeners ' + tab.listenerCount('modalState');
+  }` });
+  // One is the call that asks, and upstream loses another when a page changes under it.
+  assert.ok(Number(/listeners (\d+)/.exec(textOf(left))?.[1]) < 5, textOf(left));
+  await a.close();
+});
+
+const PROCEDURE = {
+  url: stack.site, origin: stack.site, name: 'own_tab_title', description: 'The title of the page.',
+  code: 'return { title: document.title };',
+};
+await scenario('a procedure refused because its tab closed is not counted against it', async () => {
+  const a = await agent();
+  await a.visit('/saved');
+  const saved = await a.call('procedure_save', PROCEDURE);
+  assert.ok(!saved.isError, textOf(saved));
+  for (let time = 0; time < 2; time++) {
+    await a.call('browser_tabs', { action: 'new', url: `${stack.site}/doomed` });
+    await closeTab('/doomed');
+    assert.match(textOf(await a.call(PROCEDURE.name, {})), /was not run/);
+  }
+  const then = await a.call(PROCEDURE.name, {});
+  assert.ok(!then.isError, textOf(then));
   await a.close();
 });
 
