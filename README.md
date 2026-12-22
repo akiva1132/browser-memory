@@ -110,6 +110,15 @@ run a persistent Chrome with `--remote-debugging-port=9222` and point the
 upstream at it with `--cdp-endpoint http://127.0.0.1:9222`, the setup in the
 diagram above.
 
+With several sessions on one persistent Chrome, start the upstream with
+`--init-page upstream/boundMemory.cjs`. Each session there keeps every request of
+every open tab, and without it the process grows by gigabytes in hours.
+[`upstream/playwright-mcp.memory.conf`](upstream/playwright-mcp.memory.conf) does
+that for a systemd unit. `npm run test:upstream` checks it, and the return to the
+right tab after a reconnect, on a Chrome of its own; it needs
+`PLAYWRIGHT_MCP_CLI=<path to @playwright/mcp/cli.js>`. Run it before upgrading
+`@playwright/mcp`.
+
 Add it to Claude Code (or any MCP client) as a stdio server:
 
 ```bash
@@ -121,6 +130,7 @@ claude mcp add browser -- node /path/to/browser-memory/src/gateway/index.ts
 | `PLAYWRIGHT_MCP_URL` | `http://localhost:8931/mcp` | the upstream Playwright MCP |
 | `PLAYWRIGHT_MCP_OUTPUT_DIR` | `output/` inside `BROWSER_WORK_DIR` | where the upstream writes snapshots; must match its `--output-dir` |
 | `BROWSER_CDP_URL` | `http://127.0.0.1:9222` | Chrome's debugging endpoint, for tab ownership and asking the user |
+| `BROWSER_IDLE_MS` | `600000` | how long a connection to the upstream may sit unused before it is ended; the next call opens another and returns to the same tab |
 | `BROWSER_MEMORY_DIR` | `memory/` inside the package | where lessons, API maps and logs live |
 | `BROWSER_WORK_DIR` | `work/` beside the checkout | screenshots, downloads, snapshots |
 | `BROWSER_MEMORY_WITHOUT` | empty | switch layers off, for ablation runs |

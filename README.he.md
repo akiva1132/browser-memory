@@ -36,7 +36,7 @@ credentials לכל שירות, ואין עוד אימות לתחזק.
 ```
 Chrome (systemd · CDP 9222)
       ▲
-playwright-mcp.service (HTTP 8931)     ← upstream, לא נגענו בו
+playwright-mcp.service (HTTP 8931)     ← upstream, עם upstream/boundMemory.cjs שחוסם את הזיכרון שלו
       ▲
 browser-gateway (stdio)                ← קלוד מתחבר כאן. 76 כלים: 63 + 13
       │

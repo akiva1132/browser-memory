@@ -9,6 +9,7 @@
     "test:unit": "npm run typecheck && node scripts/runTests.ts test/unit",
     "test:browser": "node scripts/browserLock.ts npm run test:browser:unlocked",
     "test:browser:unlocked": "node scripts/doctor.ts --quiet && node scripts/runTests.ts test/browser",
+    "test:upstream": "node scripts/runTests.ts test/upstream",
     "doctor": "node scripts/doctor.ts",
     "watch": "node scripts/watch.ts",
     "explain": "node scripts/explain.ts",
