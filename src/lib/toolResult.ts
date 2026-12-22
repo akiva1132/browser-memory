@@ -21,6 +21,8 @@ export type ContentBlock = { type: string; text?: string };
 export type ToolResult = {
   content?: ContentBlock[];
   isError?: boolean;
+  /** The gateway's own word that the call was refused or lost, so it says nothing about what was called. */
+  _meta?: { unanswered: true };
 };
 
 /** A plain successful answer. */
@@ -34,6 +36,9 @@ export const text = (value: string): ToolResult => ({ content: [{ type: 'text', 
  * though it were a result.
  */
 export const failure = (value: string): ToolResult => ({ ...text(value), isError: true });
+
+/** A call that was refused or lost on the way: the page never answered it. */
+export const unanswered = (value: string): ToolResult => ({ ...failure(value), _meta: { unanswered: true } });
 
 /** Everything the reply says, as one string. */
 export const bodyOf = (result: ToolResult): string =>

@@ -39,9 +39,10 @@ import type { ToolResult } from '../lib/toolResult.ts';
 import type { JsonSchema, LocalTool } from '../types.ts';
 import { ABLATABLE, WITHOUT, without, withheldTools } from './ablation.ts';
 import { apiMap, audit, observer, OUTPUT_DIR, places, procedures, store, tabs, trace, UPSTREAM } from './context.ts';
+import { listBrowserTools } from './connection.ts';
 import { attachClient, clientCapabilities, confirmWithUser, requestUserAction } from './elicit.ts';
 import {
-  callUpstream, currentDomain, getUpstream, noteNavigation, releaseTab,
+  callUpstream, currentDomain, noteNavigation, releaseTab, takeTabNote,
 } from './upstream.ts';
 import { currentPageFrom, memoryNudge, unstickHint } from './brief.ts';
 import { environment, INSTRUCTIONS, knownSites } from './instructions.ts';
@@ -213,7 +214,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       { origin: 'procedure' });
   }
   try {
-    const { tools: remote } = await (await getUpstream()).listTools();
+    const { tools: remote } = await listBrowserTools();
     // Local names win: a memory tool must never be shadowed by an upstream one.
     const taken = new Set([...byName.keys(), ...generated.map(tool => tool.name)]);
     const browser = remote.filter(tool => !taken.has(tool.name));
@@ -345,7 +346,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
       recordRun: async (name, ok) => void await procedures.recordRun(name, ok),
     });
     done(result.isError ? 'error' : 'ok', 'procedure');
-    return result;
+    const moved = takeTabNote();
+    return moved ? withNote(result, moved) : result;
   }
 
   // Before the browser sees it: a call that would sign the shared profile out of a site (21/12, task 3533).
@@ -457,7 +459,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
     ? await unstickHint(landed || currentDomain(), body).catch(() => undefined)
     : landed ? await memoryNudge(landed).catch(() => undefined) : undefined;
   const why = result.isError && !without('diagnosis') ? explainFailure(body) : undefined;
-  const extra = [why, appended].filter(Boolean).join('\n');
+  const extra = [takeTabNote(), why, appended].filter(Boolean).join('\n');
   if (extra)
     result = withNote(result, extra);
   return result;

@@ -67,24 +67,23 @@ export class TabRegistry {
    * Page target ids, in CDP's order, or undefined when the browser could not be
    * asked.
    *
-   * The distinction is load-bearing and used to be lost. An unreachable browser
-   * answered with the same empty list as a browser with no pages open, so a
-   * failed enumeration became "there were no tabs before" — and then every tab
-   * on the machine looked new, `claim` saw more than one candidate and claimed
-   * none, and the tab this session had just opened belonged to nobody. Unlike a
-   * session that is killed, which leaves a record for the next sweep to act on,
-   * that tab has no record and no route back: it stays open forever.
+   * The distinction is load-bearing. A tab missing from the list is gone, and
+   * its session opens another; a list nobody could read says nothing, and taking
+   * it for "gone" abandons a half-filled form or drops every ownership record.
    */
   async targets(): Promise<string[] | undefined> {
+    return (await this.pages())?.map(page => page.id);
+  }
+
+  /** The same, with the address each page is on. */
+  async pages(): Promise<{ id: string; url: string }[] | undefined> {
     const list = await cdp('/json/list').catch(() => undefined);
     if (!Array.isArray(list))
       return undefined;
-    return list
-        .filter((item): item is { id: string; type: string } =>
-          Boolean(item) && typeof item === 'object' &&
-          (item as { type?: string }).type === 'page' &&
-          typeof (item as { id?: string }).id === 'string')
-        .map(item => item.id);
+    return list.filter((item): item is { id: string; url: string } =>
+      Boolean(item) && typeof item === 'object' &&
+      (item as { type?: string }).type === 'page' &&
+      typeof (item as { id?: string }).id === 'string');
   }
 
   private async _read(): Promise<Owned[]> {
@@ -120,48 +119,7 @@ export class TabRegistry {
     });
   }
 
-  /**
-   * Whichever page target appeared that was not there before. Identifying the
-   * tab this way avoids trusting an index that another session may already have
-   * shifted between the call and the answer.
-   */
-  async claim(before: string[] | undefined): Promise<'claimed' | 'unenumerable' | 'ambiguous'> {
-    const now = await this.targets();
-    // Nothing can be diffed against a list that was never read, and a diff
-    // against a wrong list is worse than none: it makes tabs the user opened
-    // look like ours.
-    if (!before || !now)
-      return 'unenumerable';
-
-    const seen = new Set(before);
-    let fresh = now.filter(id => !seen.has(id));
-    if (fresh.length > 1) {
-      // Two agents opening a tab in the same instant. The other one's is in the
-      // registry as soon as it writes, so excluding what is already spoken for
-      // usually resolves this — and when it does not, claiming nothing is still
-      // the safe answer, because the cost of guessing is closing someone else's
-      // page.
-      const spoken = new Set((await this._read().catch(() => [] as Owned[])).map(tab => tab.target));
-      const unclaimed = fresh.filter(id => !spoken.has(id));
-      if (unclaimed.length === 1)
-        fresh = unclaimed;
-    }
-    if (fresh.length !== 1)
-      return 'ambiguous';
-
-    this._owned = fresh[0];
-    const entry: Owned = {
-      target: fresh[0]!,
-      pid: process.pid,
-      session: this._session,
-      at: new Date().toISOString(),
-    };
-    await this._mutate(async tabs => [[...tabs.filter(tab => tab.target !== entry.target), entry], undefined])
-        .catch(() => {});
-    return 'claimed';
-  }
-
-  /** The CDP target id of this session's own tab, once claimed. */
+  /** The CDP target id of this session's own tab, once it has one. */
   get owned(): string | undefined {
     return this._owned;
   }
@@ -218,7 +176,7 @@ export class TabRegistry {
         .catch(() => {});
   }
 
-  /** Drop our claim once the tab has been handed back through the normal path. */
+  /** Drop our record once the tab has been handed back through the normal path. */
   async release(): Promise<void> {
     const target = this._owned;
     if (!target)
